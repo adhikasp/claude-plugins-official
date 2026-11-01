@@ -442,7 +442,7 @@ impl App {
                 let len = first["length"].as_u64().unwrap_or(0) as usize;
                 let cmd: String = text.chars().take(len).collect();
                 let name = cmd.trim_start_matches('/').split('@').next().unwrap_or("").to_string();
-                if name == "model" || name == "cwd" {
+                if name == "model" || name == "cwd" || name == "compact" {
                     if dm_command_ok(self, msg) {
                         self.handle_command(&name, msg).await;
                     }
@@ -616,7 +616,13 @@ impl App {
         if let Some(t) = msg["message_thread_id"].as_i64().filter(|t| *t != 0) {
             extra["message_thread_id"] = json!(t);
         }
-        if name == "model" {
+        if name == "compact" {
+            let sender = msg["from"]["id"].to_string();
+            let thread = msg["message_thread_id"].as_i64().unwrap_or(0);
+            let route = if thread != 0 { format!("dm:{sender}:{thread}") } else { format!("dm:{sender}") };
+            let out = self.run_script(&self.cfg.tg_dir.join("compact"), &[route]).await.unwrap_or_else(|_| "failed".into());
+            let _ = self.tg.send_message(&chat, &format!("Compact: {out}"), extra).await;
+        } else if name == "model" {
             let models = ["opus", "sonnet", "haiku", "fable", "default"];
             let efforts = ["low", "medium", "high", "xhigh", "max"];
             let row = |k: &str, xs: &[&str]| -> Vec<Value> { xs.iter().map(|x| json!({ "text": x, "callback_data": format!("mdl:{k}:{x}") })).collect() };
@@ -1004,6 +1010,7 @@ async fn run() {
                         .call("setMyCommands", json!({
                             "commands": [
                                 { "command": "model", "description": "Change model or effort for this topic" },
+                                { "command": "compact", "description": "Compact this topic's session context" },
                                 { "command": "cwd", "description": "Move this topic to another herdr workspace dir" },
                             ],
                             "scope": { "type": "all_private_chats" },
