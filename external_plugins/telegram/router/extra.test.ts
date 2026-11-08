@@ -78,12 +78,30 @@ assert.deepEqual(mock.calls.map(c => c.method).filter(m => m.startsWith('send') 
 r = await call('reply', { chat_id: '1', text: 'x', files: [join(STATE, '.env')] }); assert.ok(r.isError); assert.match(r.content[0].text, /refusing to send channel state/); ok('channel state not sendable')
 r = await call('reply', { chat_id: '555', text: 'x' }); assert.ok(r.isError); assert.match(r.content[0].text, /not allowlisted/); ok('non-allowlisted chat refused')
 
-// 7. /model keyboard in DM
+// 7. keyboards: /model and /effort are separate commands, /harness and /harness-default split
+const sent = () => mock.calls.filter(c => c.method === 'sendMessage').map(c => c.body)
+const waitText = (prefix: string) => until(() => sent().some(b => String(b.text).toLowerCase().startsWith(prefix)))
+const at = (prefix: string) => sent().filter(b => String(b.text).toLowerCase().startsWith(prefix)).at(-1)
 mock.calls.length = 0
 mock.push(dm('/model', { entities: [{ type: 'bot_command', offset: 0, length: 6 }] }))
-await until(() => !!last('sendMessage')); const kb = last('sendMessage').reply_markup.inline_keyboard
-assert.equal(kb.length, 2); assert.equal(kb[0].length, 5); assert.equal(kb[0][0].callback_data, 'mdl:model:opus'); assert.equal(kb[1][4].callback_data, 'mdl:effort:max')
-assert.equal(inbox.length, 2); ok('/model keyboard, not forwarded as chat')
+await waitText('model for this topic'); let kb = at('model for this topic').reply_markup.inline_keyboard
+assert.equal(kb.length, 1); assert.equal(kb[0].length, 5); assert.equal(kb[0][0].callback_data, 'mdl:model:opus')
+assert.equal(inbox.length, 2); ok('/model keyboard, model rows only, not forwarded as chat')
+mock.calls.length = 0
+mock.push(dm('/effort', { entities: [{ type: 'bot_command', offset: 0, length: 7 }] }))
+await waitText('effort for this topic'); kb = at('effort for this topic').reply_markup.inline_keyboard
+assert.equal(kb.length, 1); assert.equal(kb[0][4].callback_data, 'mdl:effort:max')
+assert.equal(inbox.length, 2); ok('/effort keyboard, separate from /model')
+mock.calls.length = 0
+mock.push(dm('/harness-default'))
+await waitText('default harness for new topics'); kb = at('default harness for new topics').reply_markup.inline_keyboard
+assert.equal(kb.length, 2); assert.equal(kb[0][0].callback_data, 'hrd:claude'); assert.equal(kb[1][0].callback_data, 'hrd:opencode')
+assert.equal(inbox.length, 2); ok('/harness-default (hyphen, no bot_command entity) is a command, not chat')
+mock.calls.length = 0
+mock.push(dm('/harness'))
+await waitText('harness for this topic'); kb = at('harness for this topic').reply_markup.inline_keyboard
+assert.equal(kb[0][0].callback_data, 'hrn:claude'); assert.equal(kb[1][0].callback_data, 'hrn:opencode')
+assert.equal(inbox.length, 2); ok('/harness is this topic (hrn), /harness-default is the fallback (hrd)')
 
 // 8. strangers and unknown commands
 mock.push({ ...dm('hi'), from: { id: 99, is_bot: false, first_name: 'X' }, chat: { id: 99, type: 'private' } }); await Bun.sleep(300); assert.equal(inbox.length, 2); ok('stranger dropped')

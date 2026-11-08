@@ -82,7 +82,7 @@ impl Session {
 
     fn instructions(&self) -> String {
         let mut s = INSTRUCTIONS_HEAD.to_string();
-        s.push_str(&format!("\n\nThis session serves ONE Telegram route: {}. Other chats, forum topics and DMs are handled by other Claude sessions that share ~/pi-life; you never see their messages.\nThe <channel> tag carries thread_id and topic_title (the forum topic you live in) and chat_title. Replies are posted into this topic automatically.\nTo list, peek at or message the other sessions use the tg-routes, tg-peek and tg-ask commands in Bash.", self.route));
+        s.push_str(&format!("\n\nThis session serves ONE Telegram route: {}. Other chats, forum topics and DMs are handled by other Claude sessions that share ~/pi-life; you never see their messages.\nThe <channel> tag carries thread_id and topic_title (the forum topic you live in) and chat_title. Replies are posted into this topic automatically.\nIn a group, the tag also carries members: the exact count, and the names of everyone the router can identify when the group has four people or fewer (admins plus whoever has spoken; the Bot API cannot list members, so \"never seen\" means they have not messaged yet).\nTo list, peek at or message the other sessions use the tg-routes, tg-peek and tg-ask commands in Bash.", self.route));
         if self.admin {
             s.push_str("\nThis is the admin DM route: reply may target any allowlisted chat (pass message_thread_id to pick a topic).");
         }

@@ -22,6 +22,11 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// A group this small is worth naming member by member; bigger ones just get a count.
+const SMALL_GROUP: i64 = 4;
+/// getChatMemberCount/getChatAdministrators cache lifetime.
+const MEMBERS_TTL_MS: u64 = 10 * 60 * 1000;
+
 pub struct Cfg {
     pub token: String,
     pub state_dir: PathBuf,
@@ -53,6 +58,10 @@ pub struct State {
     pub topics: Map<String, Value>,
     pub registry: Map<String, Value>,
     pub next_conn: u64,
+    /// chat id -> { at, count, admins } — getChatMemberCount/getChatAdministrators cache.
+    pub members: HashMap<String, Value>,
+    /// chat id -> names of everyone who has spoken there, in first-seen order.
+    pub seen: HashMap<String, Vec<String>>,
 }
 
 pub struct App {
@@ -66,6 +75,71 @@ pub struct App {
 impl App {
     pub fn access(&self) -> Access {
         self.boot_access.clone().unwrap_or_else(|| Access::load(&self.cfg.access_file))
+    }
+
+    /// Remember who spoke in a chat. The Bot API has no "list members" method, so speakers are the
+    /// only way to put a name to the non-admins of a small group.
+    fn note_speaker(&self, chat: &str, name: &str) {
+        let mut st = self.st.lock().unwrap();
+        let v = st.seen.entry(chat.to_string()).or_default();
+        if v.len() >= 50 || v.iter().any(|x| x == name) {
+            return;
+        }
+        v.push(name.to_string());
+    }
+
+    /// One line of chat-membership context: the exact count, and — for a group of at most
+    /// SMALL_GROUP people — the names we can know (admins + everyone who has spoken here).
+    /// Counts come from getChatMemberCount and are cached; nothing here can enumerate members.
+    async fn members_line(&self, chat: &str) -> Option<String> {
+        let cached = self.st.lock().unwrap().members.get(chat).cloned();
+        let entry = match cached.filter(|v| now_ms().saturating_sub(v["at"].as_u64().unwrap_or(0)) < MEMBERS_TTL_MS) {
+            Some(v) => v,
+            None => {
+                let count = self.tg.call("getChatMemberCount", json!({ "chat_id": chat })).await.ok().and_then(|v| v.as_i64());
+                let mut admins: Vec<String> = Vec::new();
+                let mut bots = 0i64;
+                if count.map(|c| c <= SMALL_GROUP).unwrap_or(false) {
+                    if let Ok(list) = self.tg.call("getChatAdministrators", json!({ "chat_id": chat })).await {
+                        for a in list.as_array().map(|v| v.as_slice()).unwrap_or_default() {
+                            let u = &a["user"];
+                            if let Some(n) = u["username"].as_str().or_else(|| u["first_name"].as_str()) {
+                                // bots are counted but never named: the reader only cares about people
+                                if u["is_bot"].as_bool() == Some(true) {
+                                    bots += 1;
+                                } else {
+                                    admins.push(safe_name(n));
+                                }
+                            }
+                        }
+                    }
+                }
+                let e = json!({ "at": now_ms(), "count": count, "admins": admins, "bots": bots });
+                self.st.lock().unwrap().members.insert(chat.to_string(), e.clone());
+                e
+            }
+        };
+        let count = entry["count"].as_i64()?;
+        if count > SMALL_GROUP {
+            return Some(format!("{count} members"));
+        }
+        let mut names: Vec<String> = entry["admins"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+        if let Some(seen) = self.st.lock().unwrap().seen.get(chat).cloned() {
+            for n in seen {
+                if !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                    names.push(n);
+                }
+            }
+        }
+        let shown = if names.is_empty() { "nobody identified yet".to_string() } else { names.join(", ") };
+        let bots = entry["bots"].as_i64().unwrap_or(0);
+        let missing = count - names.len() as i64 - bots;
+        let incl = if bots > 0 { " (incl. bot)" } else { "" };
+        Some(if missing > 0 {
+            format!("{count} members{incl}: {shown} (+{missing} never seen)")
+        } else {
+            format!("{count} members{incl}: {shown}")
+        })
     }
     pub fn assert_allowed_chat(&self, chat: &str) -> Result<(), String> {
         let a = self.access();
@@ -404,6 +478,18 @@ fn gate(app: &App, msg: &Value, access: &Access) -> bool {
     }
 }
 
+// Bot commands handled here instead of being forwarded as chat. Telegram rejects hyphens in
+// registered command names, so the default-harness command is registered as `harness_default` and
+// also accepts `/harness-default` typed by hand.
+const BOT_COMMANDS: [&str; 6] = ["model", "effort", "compact", "cwd", "harness", "harness_default"];
+
+// The route key of the DM (or DM topic) a message came from.
+fn dm_route(msg: &Value) -> String {
+    let sender = msg["from"]["id"].to_string();
+    let thread = msg["message_thread_id"].as_i64().unwrap_or(0);
+    if thread != 0 { format!("dm:{sender}:{thread}") } else { format!("dm:{sender}") }
+}
+
 fn dm_command_ok(app: &App, msg: &Value) -> bool {
     if msg["chat"]["type"].as_str() != Some("private") || msg["from"].is_null() {
         return false;
@@ -436,18 +522,17 @@ impl App {
                 return;
             }
         }
-        // bot commands (DM only; silently consumed elsewhere)
-        if let (Some(text), Some(first)) = (msg["text"].as_str(), msg["entities"].get(0)) {
-            if first["type"] == "bot_command" && first["offset"] == 0 {
-                let len = first["length"].as_u64().unwrap_or(0) as usize;
-                let cmd: String = text.chars().take(len).collect();
-                let name = cmd.trim_start_matches('/').split('@').next().unwrap_or("").to_string();
-                if name == "model" || name == "cwd" || name == "compact" {
-                    if dm_command_ok(self, msg) {
-                        self.handle_command(&name, msg).await;
-                    }
-                    return;
+        // bot commands (DM only; silently consumed elsewhere). Telegram only turns [a-z0-9_]+ first
+        // words into bot_command entities, so a hyphenated /harness-default arrives as plain text:
+        // match the first word ourselves and normalise '-' to '_'.
+        if let Some(text) = msg["text"].as_str().filter(|t| t.starts_with('/')) {
+            let word = text.split_whitespace().next().unwrap_or("");
+            let name = word.trim_start_matches('/').split('@').next().unwrap_or("").to_lowercase().replace('-', "_");
+            if BOT_COMMANDS.contains(&name.as_str()) {
+                if dm_command_ok(self, msg) {
+                    self.handle_command(&name, msg).await;
                 }
+                return;
             }
         }
         if let Some(t) = msg["text"].as_str() {
@@ -607,6 +692,15 @@ impl App {
                 meta.insert("attachment_name".into(), json!(n));
             }
         }
+        // Group context: the exact member count, and names for a group of four or fewer.
+        if msg["chat"]["type"].as_str() != Some("private") {
+            if let Some(n) = from["username"].as_str().or_else(|| from["first_name"].as_str()) {
+                self.note_speaker(&chat_id, &safe_name(n));
+            }
+            if let Some(line) = self.members_line(&chat_id).await {
+                meta.insert("members".into(), json!(line));
+            }
+        }
         self.router_dispatch(&info, json!({ "content": text, "meta": Value::Object(meta) }));
     }
 
@@ -617,17 +711,56 @@ impl App {
             extra["message_thread_id"] = json!(t);
         }
         if name == "compact" {
-            let sender = msg["from"]["id"].to_string();
-            let thread = msg["message_thread_id"].as_i64().unwrap_or(0);
-            let route = if thread != 0 { format!("dm:{sender}:{thread}") } else { format!("dm:{sender}") };
-            let out = self.run_script(&self.cfg.tg_dir.join("compact"), &[route]).await.unwrap_or_else(|_| "failed".into());
+            let out = self.run_script(&self.cfg.tg_dir.join("compact"), &[dm_route(msg)]).await.unwrap_or_else(|_| "failed".into());
             let _ = self.tg.send_message(&chat, &format!("Compact: {out}"), extra).await;
-        } else if name == "model" {
-            let models = ["opus", "sonnet", "haiku", "fable", "default"];
-            let efforts = ["low", "medium", "high", "xhigh", "max"];
-            let row = |k: &str, xs: &[&str]| -> Vec<Value> { xs.iter().map(|x| json!({ "text": x, "callback_data": format!("mdl:{k}:{x}") })).collect() };
-            extra["reply_markup"] = json!({ "inline_keyboard": [row("model", &models), row("effort", &efforts)] });
-            let _ = self.tg.send_message(&chat, "Model (top row) or effort (bottom row) for this topic's session:", extra).await;
+        } else if name == "harness" || name == "harness_default" {
+            // /harness is this topic only; /harness-default is the fallback for routes with no choice.
+            let script = self.cfg.tg_dir.join("harness");
+            let route = dm_route(msg);
+            let is_default = name == "harness_default";
+            let arg = msg["text"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_lowercase()
+                .replace('-', "_");
+            if arg.is_empty() {
+                let (current, text) = if is_default {
+                    let cur = self.run_script(&script, &["default".to_string()]).await.unwrap_or_else(|_| "unknown".into());
+                    let text = format!("Default harness for new topics: {cur}. Pick the app new sessions start on:");
+                    (cur, text)
+                } else {
+                    let cur = self.run_script(&script, &["show".to_string(), route]).await.unwrap_or_else(|_| "unknown".into());
+                    let text = format!("Harness for this topic: {cur}. Pick the app that backs this session:");
+                    (cur, text)
+                };
+                extra["reply_markup"] = json!({ "inline_keyboard": self.harness_rows(&current, is_default).await });
+                let _ = self.tg.send_message(&chat, &text, extra).await;
+            } else if is_default {
+                let out = self.run_script(&script, &["default".to_string(), arg]).await.unwrap_or_else(|_| "failed (unknown harness?)".into());
+                let _ = self.tg.send_message(&chat, &format!("Default harness: {out}"), extra).await;
+            } else {
+                let out = self.run_script(&script, &["set".to_string(), route, arg]).await.unwrap_or_else(|_| "failed (unknown harness?)".into());
+                let _ = self.tg.send_message(&chat, &format!("Harness: {out}"), extra).await;
+            }
+        } else if name == "model" || name == "effort" {
+            let rows = self.choice_rows(&dm_route(msg), name).await;
+            if rows.is_empty() {
+                // Effort is a Claude Code flag and, for opencode, a per-model variant list that the
+                // model may simply not have (kimi-k3.1-pro: low/high/max; elorian/glimpse: thinking).
+                let text = if name == "effort" {
+                    "No effort levels for this session's model. Pick one with /model, or use this model as it is."
+                } else {
+                    "Could not list models (is the opencode server up?)."
+                };
+                let _ = self.tg.send_message(&chat, text, extra).await;
+            } else {
+                let what = if name == "effort" { "Effort" } else { "Model" };
+                extra["reply_markup"] = json!({ "inline_keyboard": rows });
+                let _ = self.tg.send_message(&chat, &format!("{what} for this topic's session:"), extra).await;
+            }
         } else {
             let script = self.cfg.tg_dir.join("list-cwds");
             let rows: Vec<Vec<String>> = match tokio::time::timeout(Duration::from_secs(10), tokio::process::Command::new(&script).output()).await {
@@ -649,6 +782,50 @@ impl App {
     async fn run_script(&self, script: &PathBuf, args: &[String]) -> Result<String, ()> {
         let o = tokio::time::timeout(Duration::from_secs(20), tokio::process::Command::new(script).args(args).output()).await.map_err(|_| ())?.map_err(|_| ())?;
         if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()) } else { Err(()) }
+    }
+
+    // One button per supported harness, current one bulleted. `is_default` decides whether a tap
+    // switches this topic (hrn) or the fallback for new topics (hrd).
+    async fn harness_rows(&self, current: &str, is_default: bool) -> Vec<Vec<Value>> {
+        let out = self.run_script(&self.cfg.tg_dir.join("harness"), &["list".to_string()]).await.unwrap_or_default();
+        let cb = if is_default { "hrd" } else { "hrn" };
+        out.lines()
+            .filter_map(|l| {
+                let mut it = l.split('\t');
+                let name = it.next()?;
+                let label = it.next().unwrap_or(name);
+                let text = if name == current { format!("• {label}") } else { label.to_string() };
+                Some(vec![json!({ "text": text, "callback_data": format!("{cb}:{name}") })])
+            })
+            .collect()
+    }
+
+    // The choices are harness-dependent (claude names vs opencode provider/model), so a script lists
+    // them: group, label, kind, value — one button per line, same group = same row. `kind` picks the
+    // /model or /effort half.
+    async fn choice_rows(&self, route: &str, kind: &str) -> Vec<Vec<Value>> {
+        let out = self
+            .run_script(&self.cfg.tg_dir.join("model-choices"), &[route.to_string()])
+            .await
+            .unwrap_or_default();
+        let mut rows: Vec<Vec<Value>> = vec![];
+        let mut groups: Vec<&str> = vec![];
+        for line in out.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 4 || f[2] != kind {
+                continue;
+            }
+            let (group, label, kind, value) = (f[0], f[1], f[2], f[3]);
+            let button = json!({ "text": label, "callback_data": format!("mdl:{kind}:{value}") });
+            match groups.iter().position(|g| *g == group) {
+                Some(i) => rows[i].push(button),
+                None => {
+                    groups.push(group);
+                    rows.push(vec![button]);
+                }
+            }
+        }
+        rows
     }
 
     async fn handle_callback(self: &Arc<Self>, cq: &Value) {
@@ -683,6 +860,7 @@ impl App {
 
         static CWD: OnceLock<Regex> = OnceLock::new();
         static MDL: OnceLock<Regex> = OnceLock::new();
+        static HRN: OnceLock<Regex> = OnceLock::new();
         static PERM: OnceLock<Regex> = OnceLock::new();
         if let Ok(Some(c)) = re(&CWD, r"^cwd:(\w+)$").captures(&data) {
             if !self.access().allow_from.contains(&sender) {
@@ -698,7 +876,7 @@ impl App {
             }
             return;
         }
-        if let Ok(Some(c)) = re(&MDL, r"^mdl:(model|effort):(\w+)$").captures(&data) {
+        if let Ok(Some(c)) = re(&MDL, r"^mdl:(model|effort):([\w./-]+)$").captures(&data) {
             if !self.access().allow_from.contains(&sender) {
                 answer(Some("Not authorized.".into())).await;
                 return;
@@ -710,6 +888,27 @@ impl App {
                     edit(format!("{} → {} ({})", &c[1], &c[2], out), None).await;
                 }
                 Err(_) => answer(Some("Failed to set.".into())).await,
+            }
+            return;
+        }
+        if let Ok(Some(c)) = re(&HRN, r"^(hrn|hrd):([a-z]+)$").captures(&data) {
+            if !self.access().allow_from.contains(&sender) {
+                answer(Some("Not authorized.".into())).await;
+                return;
+            }
+            let is_default = &c[1] == "hrd";
+            let name = c[2].to_string();
+            let args = if is_default {
+                vec!["default".to_string(), name.clone()]
+            } else {
+                vec!["set".to_string(), route.clone(), name.clone()]
+            };
+            match self.run_script(&self.cfg.tg_dir.join("harness"), &args).await {
+                Ok(out) => {
+                    answer(Some(format!("Harness → {name}"))).await;
+                    edit(format!("{} → {out}", if is_default { "Default harness" } else { "Harness" }), None).await;
+                }
+                Err(_) => answer(Some("Failed to set harness.".into())).await,
             }
             return;
         }
@@ -1009,9 +1208,12 @@ async fn run() {
                         .tg
                         .call("setMyCommands", json!({
                             "commands": [
-                                { "command": "model", "description": "Change model or effort for this topic" },
-                                { "command": "compact", "description": "Compact this topic's session context" },
-                                { "command": "cwd", "description": "Move this topic to another herdr workspace dir" },
+                                { "command": "model", "description": "Model for this topic" },
+                                { "command": "effort", "description": "Effort / reasoning for this topic" },
+                                { "command": "compact", "description": "Shrink context" },
+                                { "command": "cwd", "description": "Switch project dir" },
+                                { "command": "harness", "description": "App for this topic" },
+                                { "command": "harness_default", "description": "App for new topics" },
                             ],
                             "scope": { "type": "all_private_chats" },
                         }))
@@ -1030,7 +1232,7 @@ async fn run() {
                 }
             }
         }
-        match app.tg.call_t("getUpdates", json!({ "offset": offset, "timeout": 30 }), 45).await {
+        match app.tg.call_t("getUpdates", json!({ "offset": offset, "timeout": 30, "allowed_updates": ["message", "callback_query", "channel_post", "my_chat_member"] }), 45).await {
             Ok(v) => {
                 attempt = 0;
                 for u in v.as_array().cloned().unwrap_or_default() {
