@@ -7,7 +7,7 @@
   "scripts": {
     "build": "cargo build --release --manifest-path router-rs/Cargo.toml && cargo build --release --manifest-path bridge/Cargo.toml",
     "install-bins": "install -m755 router-rs/target/release/tg-router ~/.local/bin/tg-router && install -m755 bridge/target/release/tg-bridge ~/.local/bin/tg-bridge",
-    "test": "bun router/e2e.test.ts && bun router/restart.test.ts && bun router/extra.test.ts"
+    "test": "bun router/e2e.test.ts && bun router/restart.test.ts && bun router/extra.test.ts && bun router/pending.test.ts && bun router/enrich.test.ts"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0"

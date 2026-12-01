@@ -86,6 +86,29 @@ impl Session {
         if self.admin {
             s.push_str("\nThis is the admin DM route: reply may target any allowlisted chat (pass message_thread_id to pick a topic).");
         }
+        // A topic opened by a scheduled job (daily-assistant, dream, ig-news …) carries an
+        // origin.json that tg-notify writes when it creates the topic. Tell the session to bridge
+        // each message into the job's live pane (tg-bridge-reply) instead of answering from an empty
+        // context, so a reply like "do the first one" resumes the real thread. Routes without an
+        // origin.json are unaffected. Read on every (re)connect, so a router restart or a respawn
+        // picks it up.
+        let origin_path = crate::routes_base()
+            .join(crate::route_slug(&self.route))
+            .join("origin.json");
+        if let Ok(raw) = std::fs::read_to_string(&origin_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let host = v["host"].as_str().unwrap_or("");
+                let pane = v["pane"].as_str().unwrap_or("");
+                if !host.is_empty() && !pane.is_empty() {
+                    let job = v["job"].as_str().unwrap_or("?");
+                    let sid: String = v["session_id"].as_str().unwrap_or("").chars().take(8).collect();
+                    s.push_str(&format!(
+                        "\n\nBRIDGE: this topic was opened by the scheduled job '{job}', whose live session runs on host '{host}' (pane '{pane}', session '{sid}…'). You are a thin bridge, not the real assistant. For EVERY message in this topic: run `tg-bridge-reply '{}' \"<the message text>\"` and reply with exactly its stdout — it relays the message into that live pane, waits for its turn, and returns the answer. Do NOT answer the question yourself; the pane owns the context. If tg-bridge-reply exits non-zero (pane gone, ssh down, turn failed), THEN fall back: answer from the day's report (journal/daily/<date>.md) and say the live session was unreachable.",
+                        self.route
+                    ));
+                }
+            }
+        }
         s
     }
 
@@ -101,6 +124,22 @@ impl Session {
                     "serverInfo": { "name": "telegram", "version": "1.0.0" },
                     "instructions": self.instructions(),
                 }}));
+            }
+            ("notifications/initialized", None) => {
+                // Claude Code now listens for channel notifications: only from here may queued inbound frames
+                // (a new topic's opener, spooled messages) be delivered; earlier ones were dropped silently.
+                let (app, route) = (app.clone(), self.route.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    let go = {
+                        let mut st = app.st.lock().unwrap();
+                        st.ready.insert(route.clone());
+                        !st.booting.contains(&route)
+                    };
+                    if go {
+                        app.flush_queue(&route);
+                    }
+                });
             }
             ("ping", Some(id)) => self.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             ("tools/list", Some(id)) => self.send(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools() } })),
@@ -217,6 +256,7 @@ impl Session {
                 return Err(format!("file too large: {f} ({:.1}MB, max 50MB)", size as f64 / 1024.0 / 1024.0));
             }
         }
+        crate::log_history(&self.route, "out", "claude", &text, None, &crate::iso_now());
         let access = app.access();
         let limit = access.text_chunk_limit.unwrap_or(MAX_CHUNK_LIMIT).clamp(1, MAX_CHUNK_LIMIT);
         let reply_mode = access.reply_to_mode.clone();
@@ -244,13 +284,28 @@ impl Session {
                     second["parse_mode"] = json!("MarkdownV2");
                     match app.tg.send_message(&chat, &md::md_to_v2(&raw), second).await {
                         Ok(r) => Ok(r),
-                        Err(_) => app.tg.send_message(&chat, &raw, base).await,
+                        Err(_) => app.tg.send_message(&chat, &raw, base.clone()).await,
                     }
                 }
                 Err(e) => Err(e),
             };
             match res {
                 Ok(r) => sent_ids.push(r["message_id"].as_i64().unwrap_or(0)),
+                Err(e) if e.to_lowercase().contains("message thread not found") && base["message_thread_id"].as_i64().is_some() => {
+                    // A DM topic Telegram dissolved (the 2026-11 private-topic regression): the
+                    // client still shows it, the server rejects writes. Answer in the chat root
+                    // instead of leaving the user with silence, and remember the dead thread so
+                    // later messages in it route to the root session.
+                    let t = base["message_thread_id"].as_i64().unwrap_or(0);
+                    app.st.lock().unwrap().dead_threads.insert(format!("{chat}:{t}"));
+                    eprintln!("router: topic {t} in {chat} is gone (message thread not found); replying in the chat root");
+                    let mut root = base.clone();
+                    if let Some(o) = root.as_object_mut() { o.remove("message_thread_id"); }
+                    match app.tg.send_message(&chat, &md::unescape_v2(c), root).await {
+                        Ok(r) => sent_ids.push(r["message_id"].as_i64().unwrap_or(0)),
+                        Err(e2) => return Err(format!("reply failed after {} of {} chunk(s) sent: {e2}", sent_ids.len(), chunks.len())),
+                    }
+                }
                 Err(e) => return Err(format!("reply failed after {} of {} chunk(s) sent: {e}", sent_ids.len(), chunks.len())),
             }
         }
@@ -271,7 +326,17 @@ impl Session {
             if let (Some(r), true) = (reply_to, reply_mode != "off") {
                 fields.push(("reply_parameters".into(), json!({ "message_id": r }).to_string()));
             }
-            let r = app.tg.upload(method, field, f, fields).await?;
+            let r = match app.tg.upload(method, field, f, fields.clone()).await {
+                Ok(r) => r,
+                Err(e) if e.to_lowercase().contains("message thread not found") => {
+                    if let Some(t) = thread {
+                        app.st.lock().unwrap().dead_threads.insert(format!("{chat}:{t}"));
+                    }
+                    let root: Vec<(String, String)> = fields.into_iter().filter(|(k, _)| k != "message_thread_id").collect();
+                    app.tg.upload(method, field, f, root).await?
+                }
+                Err(e) => return Err(e),
+            };
             sent_ids.push(r["message_id"].as_i64().unwrap_or(0));
         }
         Ok(if sent_ids.len() == 1 {

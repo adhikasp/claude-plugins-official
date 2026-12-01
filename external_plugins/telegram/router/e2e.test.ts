@@ -22,7 +22,7 @@ const spawnLog = join(dir, 'spawn.log')
 // don't inherit another session's role/route (a developer shell may itself be a Telegram client)
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^TELEGRAM_/.test(k)))
 const baseEnv = {
-  ...cleanEnv, TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_ROOT: `http://localhost:${PORT}`, TELEGRAM_STATE_DIR: STATE,
+  ...cleanEnv, TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_ROOT: `http://localhost:${PORT}`, TELEGRAM_STATE_DIR: STATE, TELEGRAM_HISTORY_DIR: join(STATE, "routes"),
   TELEGRAM_ACCESS_MODE: 'static', TELEGRAM_ROUTER_SOCK: join(STATE, 'router.sock'),
 } as Record<string, string>
 

@@ -15,7 +15,7 @@ const dir = mkdtempSync(join(tmpdir(), 'tg-x-')); const STATE = join(dir, 's'); 
 writeFileSync(join(STATE, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['1'], groups: {}, chunkMode: 'newline' }))
 writeFileSync(join(STATE, '.env'), 'SECRET=1\n')
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^TELEGRAM_/.test(k))),
-  TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_ROOT: `http://localhost:${PORT}`, TELEGRAM_STATE_DIR: STATE,
+  TELEGRAM_BOT_TOKEN: TOKEN, TELEGRAM_API_ROOT: `http://localhost:${PORT}`, TELEGRAM_STATE_DIR: STATE, TELEGRAM_HISTORY_DIR: join(STATE, "routes"),
   TELEGRAM_ACCESS_MODE: 'static', TELEGRAM_ROUTER_SOCK: join(STATE, 'router.sock') } as Record<string, string>
 const mock = startMock(PORT, TOKEN)
 const router = Bun.spawn([ROUTER_BIN],
@@ -94,13 +94,13 @@ assert.equal(kb.length, 1); assert.equal(kb[0][4].callback_data, 'mdl:effort:max
 assert.equal(inbox.length, 2); ok('/effort keyboard, separate from /model')
 mock.calls.length = 0
 mock.push(dm('/harness-default'))
-await waitText('default harness for new topics'); kb = at('default harness for new topics').reply_markup.inline_keyboard
-assert.equal(kb.length, 2); assert.equal(kb[0][0].callback_data, 'hrd:claude'); assert.equal(kb[1][0].callback_data, 'hrd:opencode')
+await waitText('default harness for this chat'); kb = at('default harness for this chat').reply_markup.inline_keyboard
+assert.equal(kb.map(r => r[0].callback_data).join(','), 'hrd:claude,hrd:opencode,hrd:kelir')
 assert.equal(inbox.length, 2); ok('/harness-default (hyphen, no bot_command entity) is a command, not chat')
 mock.calls.length = 0
 mock.push(dm('/harness'))
 await waitText('harness for this topic'); kb = at('harness for this topic').reply_markup.inline_keyboard
-assert.equal(kb[0][0].callback_data, 'hrn:claude'); assert.equal(kb[1][0].callback_data, 'hrn:opencode')
+assert.equal(kb.map(r => r[0].callback_data).join(','), 'hrn:claude,hrn:opencode,hrn:kelir')
 assert.equal(inbox.length, 2); ok('/harness is this topic (hrn), /harness-default is the fallback (hrd)')
 
 // 8. strangers and unknown commands
@@ -110,5 +110,7 @@ mock.push(dm('/start', { entities: [{ type: 'bot_command', offset: 0, length: 6 
 // 9. attachments meta
 mock.push(dm('', { text: undefined, document: { file_id: 'F1', file_unique_id: 'U1', file_name: 'a<b>.pdf', file_size: 12, mime_type: 'application/pdf' } }))
 await until(() => inbox.length === 4); const am = inbox[3].meta
-assert.equal(am.attachment_kind, 'document'); assert.equal(am.attachment_file_id, 'F1'); assert.equal(am.attachment_name, 'a_b_.pdf'); assert.equal(am.attachment_size, '12'); assert.equal(inbox[3].content, '(document: a_b_.pdf)'); ok('document attachment meta sanitized')
+assert.equal(am.attachment_kind, 'document'); assert.equal(am.attachment_file_id, 'F1'); assert.equal(am.attachment_name, 'a_b_.pdf'); assert.equal(am.attachment_size, '12'); // content is what a harness that ignores meta still shows: the attachment line is appended by
+// the router's enrichment, so the session knows a file arrived even without reading meta.
+assert.equal(inbox[3].content, '(document: a_b_.pdf)\n[document attached: a_b_.pdf]'); ok('document attachment meta sanitized')
 console.log(`extra checks passed (${n})`); await client.close(); router.kill(); mock.stop(); process.exit(0)

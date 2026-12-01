@@ -3,6 +3,7 @@
 //! One long-polling Bot API consumer; one Claude session per route. Sessions attach through `tg-bridge`
 //! (the router hosts each session's MCP server) or, for the old fallback, as legacy bun clients ("hello").
 mod access;
+mod enrich;
 mod md;
 mod mcp;
 mod tg;
@@ -37,6 +38,9 @@ pub struct Cfg {
     pub routes_file: PathBuf,
     pub is_static: bool,
     pub tg_dir: PathBuf,
+    /// Command that prints a transcript on stdout; empty/absent disables transcription.
+    pub transcribe_cmd: PathBuf,
+    pub transcribe_timeout: u64,
 }
 
 #[derive(Clone)]
@@ -49,19 +53,32 @@ pub struct Client {
 #[derive(Default)]
 pub struct State {
     pub clients: HashMap<String, Client>,
-    pub queues: HashMap<String, Vec<Value>>,
+    pub queues: HashMap<String, Vec<(u64, Value)>>,
     pub spawning: HashMap<String, tokio::task::AbortHandle>,
     pub booting: HashSet<String>,
+    /// Routes whose bridge has finished the MCP handshake (`notifications/initialized`). Claude Code only
+    /// listens for `notifications/claude/channel` after that; a frame sent earlier is silently dropped
+    /// (2026-11-22: the opener of a new topic, a video with its file id, never reached the session).
+    pub ready: HashSet<String>,
     pub perm_owners: HashMap<String, String>,
     pub pending_ack: HashMap<String, Vec<(String, i64)>>,
     pub pending_perms: HashMap<String, (String, String, String)>,
     pub topics: Map<String, Value>,
     pub registry: Map<String, Value>,
+    /// chat id -> (thread id, created ms) of a topic announced by a forum_topic_created
+    /// service message whose opener has not arrived yet (Telegram DM topics deliver the
+    /// message that creates the topic without message_thread_id).
+    pub pending_topic: HashMap<String, (i64, u64)>,
+    /// "chat:thread" of topics Telegram reports as gone (400 message thread not found): route
+    /// their messages to the chat root session instead of spawning a per-topic one.
+    pub dead_threads: std::collections::HashSet<String>,
     pub next_conn: u64,
     /// chat id -> { at, count, admins } — getChatMemberCount/getChatAdministrators cache.
     pub members: HashMap<String, Value>,
     /// chat id -> names of everyone who has spoken there, in first-seen order.
     pub seen: HashMap<String, Vec<String>>,
+    /// route -> sender of the per-route enrichment worker (see `enqueue_dispatch`).
+    pub dispatch_tx: HashMap<String, UnboundedSender<(RouteInfo, Value)>>,
 }
 
 pub struct App {
@@ -159,7 +176,7 @@ fn safe_name(s: &str) -> String {
     s.chars().map(|c| if "<>[]\r\n;".contains(c) { '_' } else { c }).collect()
 }
 
-fn iso(secs: i64) -> String {
+pub fn iso(secs: i64) -> String {
     // civil-from-days (Howard Hinnant)
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
@@ -176,6 +193,8 @@ fn iso(secs: i64) -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
+pub fn iso_now() -> String { iso((now_ms() / 1000) as i64) }
+
 fn save_json(file: &PathBuf, v: &Map<String, Value>) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(s) = serde_json::to_string_pretty(&Value::Object(v.clone())) {
@@ -185,9 +204,142 @@ fn save_json(file: &PathBuf, v: &Map<String, Value>) {
     }
 }
 
+
+/// Directory holding one folder per route (`routes/<slug>/`); `spawn-route` writes the route state
+/// there, so the router's own per-route files (history, pending) live beside it.
+pub(crate) fn routes_base() -> PathBuf {
+    std::env::var("TELEGRAM_HISTORY_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/telegram-session/routes")
+    })
+}
+
+/// `dm:1:2` -> `dm-1-2`, `-100123:4` -> `100123-4`: the folder name `spawn-route` uses.
+pub(crate) fn route_slug(route: &str) -> String {
+    let r = route.strip_prefix("dm:").map(|s| format!("dm-{s}")).unwrap_or_else(|| route.trim_start_matches('-').to_string());
+    r.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// Append one line to the route's rolling history (`routes/<slug>/history.jsonl` next to the route state).
+/// The Bot API has no history call, so this is the only record a replacement session can be seeded from.
+pub fn log_history(route: &str, dir: &str, who: &str, text: &str, msg_id: Option<&str>, ts: &str) {
+    use std::io::Write;
+    if text.trim().is_empty() { return; }
+    let d = routes_base().join(route_slug(route));
+    let _ = std::fs::create_dir_all(&d);
+    let f = d.join("history.jsonl");
+    let line = json!({ "ts": ts, "dir": dir, "who": who, "id": msg_id, "text": text.chars().take(4000).collect::<String>() });
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let _ = writeln!(fh, "{line}");
+    }
+}
+
+// ------------------------------------------------------------------ pending (undelivered) inbound
+
+/// Serialises the pending spool so two flushes (attach + spawn-exit) cannot deliver the same frame twice.
+static SPOOL: Mutex<()> = Mutex::new(());
+
+/// How long an undelivered message stays replayable; older ones are dropped (the bot is not an archive).
+fn pending_ttl_ms() -> u64 {
+    std::env::var("TELEGRAM_PENDING_TTL_SECS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1800) * 1000
+}
+
+fn spool_file(route: &str) -> PathBuf {
+    routes_base().join(route_slug(route)).join("pending.jsonl")
+}
+
+/// Reverse of the route naming: `dm:<uid>[:thread]` or `<chat>[:thread]`.
+pub(crate) fn parse_route_value(route: &str) -> (String, i64) {
+    if let Some(rest) = route.strip_prefix("dm:") {
+        let mut it = rest.split(':');
+        let chat = it.next().unwrap_or("").to_string();
+        return (chat, it.next().and_then(|t| t.parse().ok()).unwrap_or(0));
+    }
+    match route.rfind(':') {
+        Some(i) => (route[..i].to_string(), route[i + 1..].parse().unwrap_or(0)),
+        None => (route.to_string(), 0),
+    }
+}
+
+/// Identity of one inbound frame, for de-duplicating spool against queue.
+fn frame_key(f: &Value) -> String {
+    let m = &f["params"]["meta"];
+    format!(
+        "{}|{}|{}",
+        m["message_id"].as_str().unwrap_or(""),
+        m["chat_id"].as_str().unwrap_or(""),
+        m["ts"].as_str().unwrap_or("")
+    )
+}
+
+/// Persist a frame that has not reached a client yet. The in-memory queue died with the process and
+/// the spawn timeout used to drop it outright, so a router restart (or a session that never came up)
+/// silently ate the message — including the `attachment_file_id` of a voice note, which the Bot API
+/// cannot hand out again (2026-11-14: two voice notes at 19:27 lost this way).
+fn spool_append(route: &str, frame: &Value) {
+    use std::io::Write;
+    let _g = SPOOL.lock().unwrap();
+    let f = spool_file(route);
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let line = json!({ "ts": now_ms(), "key": frame_key(frame), "frame": frame });
+        let _ = writeln!(fh, "{line}");
+    }
+}
+
+/// Undelivered frames still worth replaying (younger than the TTL, last 50), oldest first. Expired
+/// lines are rewritten out of the file, so a stuck route cannot grow it without bound.
+fn spool_load_locked(route: &str) -> Vec<Value> {
+    let f = spool_file(route);
+    let Ok(text) = std::fs::read_to_string(&f) else { return vec![] };
+    let cutoff = now_ms().saturating_sub(pending_ttl_ms());
+    let mut keep: Vec<(u64, Value)> = Vec::new();
+    let mut expired = 0usize;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["ts"].as_u64().unwrap_or(0) < cutoff {
+            expired += 1;
+        } else if v["frame"].is_object() {
+            keep.push((v["ts"].as_u64().unwrap_or(0), v["frame"].clone()));
+        }
+    }
+    if expired > 0 {
+        eprintln!("router: {expired} pending message(s) for {route} expired undelivered");
+    }
+    if keep.len() > 50 {
+        let drop_n = keep.len() - 50;
+        eprintln!("router: dropping {drop_n} oldest pending message(s) for {route}");
+        keep.drain(0..drop_n);
+    }
+    keep.sort_by_key(|(ts, _)| *ts);
+    let rest: String = keep
+        .iter()
+        .filter_map(|(ts, fr)| serde_json::to_string(&json!({ "ts": ts, "key": frame_key(fr), "frame": fr })).ok().map(|s| s + "\n"))
+        .collect();
+    let _ = std::fs::write(&f, rest);
+    keep.into_iter().map(|(_, fr)| fr).collect()
+}
+
+/// Drop the spool entries that have just been delivered (and empty/deleted files stay out of the way).
+fn spool_drop_locked(route: &str, delivered: &HashSet<String>) {
+    let f = spool_file(route);
+    let Ok(text) = std::fs::read_to_string(&f) else { return };
+    let rest: String = text
+        .lines()
+        .filter(|l| serde_json::from_str::<Value>(l).map(|v| !delivered.contains(v["key"].as_str().unwrap_or(""))).unwrap_or(false))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    if rest.trim().is_empty() {
+        let _ = std::fs::remove_file(&f);
+    } else {
+        let _ = std::fs::write(&f, rest);
+    }
+}
+
 // ------------------------------------------------------------------ routing
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RouteInfo {
     pub route: String,
     pub chat: String,
@@ -212,9 +364,25 @@ impl App {
         save_json(&self.cfg.topics_file, &st.topics);
     }
 
+    pub fn info_for(&self, route: &str) -> Option<RouteInfo> {
+        let st = self.st.lock().unwrap();
+        let v = st.registry.get(route)?;
+        let (chat, thread) = parse_route_value(route);
+        Some(RouteInfo {
+            route: route.to_string(),
+            chat,
+            thread,
+            chat_title: v["title"].as_str().filter(|_| thread == 0).map(|s| s.to_string()),
+            topic_title: v["title"].as_str().filter(|_| thread != 0).map(|s| s.to_string()),
+        })
+    }
+
     fn route_for(&self, msg: &Value) -> RouteInfo {
         let chat = msg["chat"]["id"].to_string();
-        let thread = if msg["is_topic_message"].as_bool() == Some(true) { msg["message_thread_id"].as_i64().unwrap_or(0) } else { 0 };
+        let mut thread = if msg["is_topic_message"].as_bool() == Some(true) { msg["message_thread_id"].as_i64().unwrap_or(0) } else { 0 };
+        if thread != 0 && self.st.lock().unwrap().dead_threads.contains(&format!("{chat}:{thread}")) {
+            thread = 0; // dissolved topic (Telegram's private-topic regression): use the root session
+        }
         self.learn_topic(&chat, thread, msg["reply_to_message"]["forum_topic_created"]["name"].as_str());
         let topic_title = |app: &App| -> Option<String> {
             if thread == 0 {
@@ -243,6 +411,35 @@ impl App {
         RouteInfo { route: format!("{chat}:{thread}"), chat: chat.clone(), thread, chat_title: title, topic_title: tt }
     }
 
+    /// Telegram omits `message_thread_id` on the user message that opens a DM topic; attach that
+    /// message to the topic announced just before it. The entry is consumed, so only the opener
+    /// binds, and only for a short window after the topic was created.
+    fn promote_pending_topic(&self, msg: &Value) -> Option<Value> {
+        if msg["chat"]["type"].as_str() != Some("private") {
+            return None;
+        }
+        if msg["message_thread_id"].as_i64().unwrap_or(0) != 0 {
+            return None;
+        }
+        if msg["from"]["is_bot"].as_bool() == Some(true) {
+            return None;
+        }
+        let chat = msg["chat"]["id"].to_string();
+        let thread = {
+            let mut st = self.st.lock().unwrap();
+            let (thread, at) = *st.pending_topic.get(&chat)?;
+            st.pending_topic.remove(&chat);
+            if thread == 0 || now_ms().saturating_sub(at) > 10 * 60 * 1000 {
+                return None;
+            }
+            thread
+        };
+        let mut m = msg.clone();
+        m["message_thread_id"] = json!(thread);
+        m["is_topic_message"] = json!(true);
+        Some(m)
+    }
+
     fn touch(&self, info: &RouteInfo) {
         let mut st = self.st.lock().unwrap();
         let connected = st.clients.contains_key(&info.route);
@@ -259,6 +456,24 @@ impl App {
         e.insert("lastActive".into(), json!(now_ms()));
         e.insert("connected".into(), json!(connected));
         st.registry.insert(info.route.clone(), Value::Object(e));
+        save_json(&self.cfg.routes_file, &st.registry);
+    }
+
+    /// Mirror a renamed topic into the registry so `tg-routes` / `tg-ask <title>` / inbound
+    /// `topic_title` see it at once, instead of on the next touch().
+    fn set_route_title(&self, chat: &str, thread: i64, name: &str) {
+        let mut st = self.st.lock().unwrap();
+        let keys: Vec<String> = st
+            .registry
+            .iter()
+            .filter(|(_, v)| v["chat"].as_str() == Some(chat) && v["thread"].as_i64() == Some(thread))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            if let Some(e) = st.registry.get_mut(&k) {
+                e["title"] = json!(name);
+            }
+        }
         save_json(&self.cfg.routes_file, &st.registry);
     }
 
@@ -281,15 +496,34 @@ impl App {
         let _ = c.tx.send(line);
     }
 
-    fn flush_queue(&self, route: &str) {
+    pub(crate) fn flush_queue(&self, route: &str) {
         let (c, q) = {
             let mut st = self.st.lock().unwrap();
             let Some(c) = st.clients.get(route).cloned() else { return };
+            if c.bridge && !st.ready.contains(route) {
+                return; // mcp.rs flushes on notifications/initialized
+            }
             (c, st.queues.remove(route).unwrap_or_default())
         };
-        for f in q {
+        let mut sent: HashSet<String> = HashSet::new();
+        let _g = SPOOL.lock().unwrap();
+        let cutoff = now_ms().saturating_sub(pending_ttl_ms());
+        for (queued_at, f) in q {
+            if queued_at < cutoff {
+                eprintln!("router: 1 queued message for {route} expired undelivered");
+                continue;
+            }
+            sent.insert(frame_key(&f));
             Self::deliver(&c, &f);
         }
+        // Replay what a failed spawn, a restart or an earlier disconnect left on disk. This used to
+        // be an in-memory queue only, so the 150 s timeout and every restart dropped the message.
+        for f in spool_load_locked(route) {
+            if sent.insert(frame_key(&f)) {
+                Self::deliver(&c, &f);
+            }
+        }
+        spool_drop_locked(route, &sent);
     }
 
     fn router_dispatch(self: &Arc<Self>, info: &RouteInfo, mut params: Value) {
@@ -307,21 +541,88 @@ impl App {
             }
         }
         self.touch(info);
+        self.enqueue_dispatch(info, params);
+    }
+
+    /// Hand a frame to this route's serial worker. Enrichment (download + transcription) takes
+    /// seconds, so it cannot run inside the poll loop: one voice note would stall every other route.
+    /// One worker per route keeps the messages in the order Telegram sent them, which a per-message
+    /// `tokio::spawn` would not (a 4 s voice note overtaking the text message behind it).
+    fn enqueue_dispatch(self: &Arc<Self>, info: &RouteInfo, params: Value) {
+        let route = info.route.clone();
+        let tx = {
+            let mut st = self.st.lock().unwrap();
+            let tx = st.dispatch_tx.entry(route.clone()).or_insert_with(|| {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(RouteInfo, Value)>();
+                let app = self.clone();
+                tokio::spawn(async move {
+                    while let Some((info, mut params)) = rx.recv().await {
+                        app.enrich(&mut params).await;
+                        app.dispatch_ready(&info, params);
+                    }
+                });
+                tx
+            });
+            tx.clone()
+        };
+        // The frame carries its own RouteInfo: re-resolving it from the registry would drop the
+        // message whenever a route is not there yet (a brand-new topic before `touch` is written).
+        let _ = tx.send((info.clone(), params));
+    }
+
+    /// Make an inbound frame self-contained: local paths for what arrived, and words for audio.
+    async fn enrich(self: &Arc<Self>, params: &mut Value) {
+        let meta = params["meta"].clone();
+        let mut patch = Map::new();
+        if let Some(p) = enrich::enrich_attachment(&self.tg, &self.cfg.inbox_dir, &meta, &self.cfg.transcribe_cmd, self.cfg.transcribe_timeout).await {
+            patch = p;
+        }
+        if let Some(m) = params["meta"].as_object_mut() {
+            for (k, v) in patch {
+                m.insert(k, v);
+            }
+        }
+        // `content` is what a harness that ignores meta still shows, so the transcript belongs here:
+        // Claude (via tg-bridge), opencode and kelir all display `content`, and the three used to
+        // each re-download and re-transcribe a voice note (or hand the session a bare file id).
+        let mut text = params["content"].as_str().unwrap_or("").to_string();
+        if let Some(t) = params["meta"]["transcript"].as_str() {
+            if !t.is_empty() && !text.contains("voice note transcript") {
+                text.push_str(&format!("\n\n[voice note transcript]\n{t}"));
+            }
+        }
+        let line = enrich::attachment_line(&params["meta"]);
+        if !line.is_empty() && !text.contains(&line) {
+            text.push_str(&line);
+        }
+        params["content"] = json!(text);
+    }
+
+    /// Deliver an enriched frame: the path every inbound message took before enrichment moved here.
+    fn dispatch_ready(self: &Arc<Self>, info: &RouteInfo, params: Value) {
+        {
+            let meta = &params["meta"];
+            let mut t = params["content"].as_str().unwrap_or("").to_string();
+            if let Some(k) = meta["attachment_kind"].as_str() { t = format!("[{k}] {t}"); }
+            if meta["image_path"].is_string() { t = format!("[photo] {t}"); }
+            log_history(&info.route, "in", meta["user"].as_str().unwrap_or("?"), &t, meta["message_id"].as_str(), meta["ts"].as_str().unwrap_or(""));
+        }
         let frame = json!({ "type": "inbound", "params": params });
         let need_spawn = {
             let mut st = self.st.lock().unwrap();
             if let Some(c) = st.clients.get(&info.route).cloned() {
-                if !st.booting.contains(&info.route) {
+                if !st.booting.contains(&info.route) && (!c.bridge || st.ready.contains(&info.route)) {
                     drop(st);
                     Self::deliver(&c, &frame);
                     return;
                 }
             }
-            st.queues.entry(info.route.clone()).or_default().push(frame);
+            st.queues.entry(info.route.clone()).or_default().push((now_ms(), frame.clone()));
             !st.spawning.contains_key(&info.route) && !st.booting.contains(&info.route)
         };
+        spool_append(&info.route, &frame);
         if need_spawn {
-            self.spawn_session(info);
+            self.spawn_session(&info);
         }
     }
 
@@ -363,17 +664,19 @@ impl App {
                 if st.clients.contains_key(&route) {
                     false
                 } else {
+                    // Keep nothing in memory — the spool already holds these frames and will replay
+                    // them when a bridge finally attaches (or after a restart).
                     st.queues.remove(&route);
                     true
                 }
             };
             if missing {
-                eprintln!("router: session for {route} did not connect in time");
+                eprintln!("router: session for {route} did not connect in time (message kept pending)");
                 let mut extra = json!({});
                 if thread != 0 {
                     extra["message_thread_id"] = json!(thread);
                 }
-                let _ = app.tg.send_message(&chat, "The session for this chat did not start in time. Send the message again in a minute.", extra).await;
+                let _ = app.tg.send_message(&chat, "The session for this chat is still starting. Your message is queued and will be answered once it connects — no need to resend.", extra).await;
             }
         });
         self.st.lock().unwrap().spawning.insert(info.route.clone(), h.abort_handle());
@@ -481,7 +784,7 @@ fn gate(app: &App, msg: &Value, access: &Access) -> bool {
 // Bot commands handled here instead of being forwarded as chat. Telegram rejects hyphens in
 // registered command names, so the default-harness command is registered as `harness_default` and
 // also accepts `/harness-default` typed by hand.
-const BOT_COMMANDS: [&str; 6] = ["model", "effort", "compact", "cwd", "harness", "harness_default"];
+const BOT_COMMANDS: [&str; 9] = ["model", "effort", "compact", "cwd", "harness", "harness_default", "status", "speedtest", "ack"];
 
 // The route key of the DM (or DM topic) a message came from.
 fn dm_route(msg: &Value) -> String {
@@ -509,19 +812,65 @@ impl App {
 
     async fn handle_message(self: &Arc<Self>, msg: &Value) {
         let chat = msg["chat"]["id"].to_string();
-        // topic service messages
-        for key in ["forum_topic_created", "forum_topic_edited"] {
-            if msg.get(key).is_some() {
-                let a = self.access();
-                let sender = msg["from"]["id"].to_string();
-                let allowed = a.groups.contains_key(&chat) || (msg["chat"]["type"] == "private" && a.allow_from.contains(&sender));
-                if allowed {
-                    let thread = if key == "forum_topic_created" { msg["message_thread_id"].as_i64().or(msg["message_id"].as_i64()) } else { msg["message_thread_id"].as_i64() };
-                    self.learn_topic(&chat, thread.unwrap_or(0), msg[key]["name"].as_str());
+        // Diagnostic: the shape of DM updates (topic fields are what decide routing).
+        // Enabled only when TELEGRAM_DEBUG_UPDATES is set in the service environment.
+        if std::env::var("TELEGRAM_DEBUG_UPDATES").is_ok()
+            && msg["chat"]["type"].as_str() == Some("private")
+            && msg["from"]["is_bot"].as_bool() != Some(true)
+        {
+            eprintln!(
+                "router: dm msg={} thread={:?} is_topic={:?} topic_created={:?} reply_to={:?}",
+                msg["message_id"],
+                msg["message_thread_id"],
+                msg["is_topic_message"],
+                msg.get("forum_topic_created").is_some(),
+                msg["reply_to_message"]["message_id"]
+            );
+        }
+        // topic service messages. Telegram sometimes sends the "topic created" notice as its own
+        // update and sometimes on the opener itself (with the user's text attached), so only stop
+        // here when the message carries no content.
+        let has_content = ["text", "caption", "photo", "document", "voice", "audio", "video", "video_note", "sticker", "animation"]
+            .iter()
+            .any(|k| msg.get(*k).is_some());
+        let service = ["forum_topic_created", "forum_topic_edited"].into_iter().find(|k| msg.get(*k).is_some());
+        if let Some(key) = service {
+            let a = self.access();
+            let sender = msg["from"]["id"].to_string();
+            let allowed = a.groups.contains_key(&chat) || (msg["chat"]["type"] == "private" && a.allow_from.contains(&sender));
+            if allowed {
+                let thread = if key == "forum_topic_created" { msg["message_thread_id"].as_i64().or(msg["message_id"].as_i64()) } else { msg["message_thread_id"].as_i64() };
+                self.learn_topic(&chat, thread.unwrap_or(0), msg[key]["name"].as_str());
+                // Telegram DM topics: a user message that starts a topic arrives as a
+                // thread-less message right after this service update. Remember the new
+                // topic so promote_pending_topic() can attach the opener to it.
+                if key == "forum_topic_created" {
+                    if let Some(t) = thread.filter(|t| *t != 0) {
+                        self.st.lock().unwrap().pending_topic.insert(chat.clone(), (t, now_ms()));
+                    }
                 }
+            }
+            if !has_content {
                 return;
             }
+            // The opener carried its own thread id (nothing to promote), so drop the pending
+            // entry to keep a later root message from being attached to this topic.
+            self.st.lock().unwrap().pending_topic.remove(&chat);
         }
+        // An opener whose thread id Telegram omitted (DM topics): route it as the topic it
+        // created instead of falling back to the chat's root session.
+        let promoted;
+        let msg = match self.promote_pending_topic(msg) {
+            Some(m) => {
+                promoted = m;
+                eprintln!(
+                    "router: attached opener {} to new topic {} in {}",
+                    promoted["message_id"], promoted["message_thread_id"], chat
+                );
+                &promoted
+            }
+            None => msg,
+        };
         // bot commands (DM only; silently consumed elsewhere). Telegram only turns [a-z0-9_]+ first
         // words into bot_command entities, so a hyphenated /harness-default arrives as plain text:
         // match the first word ourselves and normalise '-' to '_'.
@@ -536,52 +885,44 @@ impl App {
             }
         }
         if let Some(t) = msg["text"].as_str() {
-            self.handle_inbound(msg, t.to_string(), None, None).await;
+            self.handle_inbound(msg, t.to_string(), None).await;
         } else if let Some(photos) = msg["photo"].as_array() {
             let cap = msg["caption"].as_str().unwrap_or("(photo)").to_string();
             let best = photos.last().cloned().unwrap_or(Value::Null);
-            self.handle_inbound(msg, cap, Some(best), None).await;
+            // No download here: `enrich` does it on the route's worker, so a slow file never stalls
+            // the poll loop and every harness gets `image_path` without doing its own getFile.
+            let att = Attachment { kind: "photo", file_id: best["file_id"].as_str().unwrap_or("").into(), size: best["file_size"].as_i64(), mime: Some("image/jpeg".into()), name: None };
+            self.handle_inbound(msg, cap, Some(att)).await;
         } else if let Some(d) = msg.get("document") {
             let name = d["file_name"].as_str().map(safe_name);
             let text = msg["caption"].as_str().map(|s| s.to_string()).unwrap_or_else(|| format!("(document: {})", name.clone().unwrap_or("file".into())));
             let att = Attachment { kind: "document", file_id: d["file_id"].as_str().unwrap_or("").into(), size: d["file_size"].as_i64(), mime: d["mime_type"].as_str().map(|s| s.into()), name };
-            self.handle_inbound(msg, text, None, Some(att)).await;
+            self.handle_inbound(msg, text, Some(att)).await;
         } else if let Some(v) = msg.get("voice") {
             let text = msg["caption"].as_str().unwrap_or("(voice message)").to_string();
             let att = Attachment { kind: "voice", file_id: v["file_id"].as_str().unwrap_or("").into(), size: v["file_size"].as_i64(), mime: v["mime_type"].as_str().map(|s| s.into()), name: None };
-            self.handle_inbound(msg, text, None, Some(att)).await;
+            self.handle_inbound(msg, text, Some(att)).await;
         } else if let Some(a) = msg.get("audio") {
             let name = a["file_name"].as_str().map(safe_name);
             let title = a["title"].as_str().map(safe_name);
             let text = msg["caption"].as_str().map(|s| s.to_string()).unwrap_or_else(|| format!("(audio: {})", title.or(name.clone()).unwrap_or("audio".into())));
             let att = Attachment { kind: "audio", file_id: a["file_id"].as_str().unwrap_or("").into(), size: a["file_size"].as_i64(), mime: a["mime_type"].as_str().map(|s| s.into()), name };
-            self.handle_inbound(msg, text, None, Some(att)).await;
+            self.handle_inbound(msg, text, Some(att)).await;
         } else if let Some(v) = msg.get("video") {
             let text = msg["caption"].as_str().unwrap_or("(video)").to_string();
             let att = Attachment { kind: "video", file_id: v["file_id"].as_str().unwrap_or("").into(), size: v["file_size"].as_i64(), mime: v["mime_type"].as_str().map(|s| s.into()), name: v["file_name"].as_str().map(safe_name) };
-            self.handle_inbound(msg, text, None, Some(att)).await;
+            self.handle_inbound(msg, text, Some(att)).await;
         } else if let Some(v) = msg.get("video_note") {
             let att = Attachment { kind: "video_note", file_id: v["file_id"].as_str().unwrap_or("").into(), size: v["file_size"].as_i64(), mime: None, name: None };
-            self.handle_inbound(msg, "(video note)".into(), None, Some(att)).await;
+            self.handle_inbound(msg, "(video note)".into(), Some(att)).await;
         } else if let Some(s) = msg.get("sticker") {
             let emoji = s["emoji"].as_str().map(|e| format!(" {e}")).unwrap_or_default();
             let att = Attachment { kind: "sticker", file_id: s["file_id"].as_str().unwrap_or("").into(), size: s["file_size"].as_i64(), mime: None, name: None };
-            self.handle_inbound(msg, format!("(sticker{emoji})"), None, Some(att)).await;
+            self.handle_inbound(msg, format!("(sticker{emoji})"), Some(att)).await;
         }
     }
 
-    async fn download_photo(&self, best: &Value) -> Option<String> {
-        let file = self.tg.call("getFile", json!({ "file_id": best["file_id"] })).await.ok()?;
-        let fp = file["file_path"].as_str()?;
-        let bytes = self.tg.download(fp).await.ok()?;
-        let ext = fp.rsplit('.').next().filter(|e| *e != fp).unwrap_or("jpg");
-        let path = self.cfg.inbox_dir.join(format!("{}-{}.{}", now_ms(), best["file_unique_id"].as_str().unwrap_or("p"), ext));
-        std::fs::create_dir_all(&self.cfg.inbox_dir).ok()?;
-        std::fs::write(&path, bytes).ok()?;
-        Some(path.to_string_lossy().into_owned())
-    }
-
-    async fn handle_inbound(self: &Arc<Self>, msg: &Value, text: String, photo: Option<Value>, att: Option<Attachment>) {
+    async fn handle_inbound(self: &Arc<Self>, msg: &Value, text: String, att: Option<Attachment>) {
         let access = self.access();
         if !gate(self, msg, &access) {
             return;
@@ -631,10 +972,6 @@ impl App {
             }
         }
 
-        let image_path = match &photo {
-            Some(p) => self.download_photo(p).await,
-            None => None,
-        };
 
         let reply_to = msg.get("reply_to_message").filter(|r| r.get("forum_topic_created").is_none());
         let reply_text = reply_to
@@ -675,9 +1012,6 @@ impl App {
             if !reply_text.is_empty() {
                 meta.insert("reply_to_text".into(), json!(reply_text));
             }
-        }
-        if let Some(p) = image_path {
-            meta.insert("image_path".into(), json!(p));
         }
         if let Some(a) = att {
             meta.insert("attachment_kind".into(), json!(a.kind));
@@ -728,8 +1062,8 @@ impl App {
                 .replace('-', "_");
             if arg.is_empty() {
                 let (current, text) = if is_default {
-                    let cur = self.run_script(&script, &["default".to_string()]).await.unwrap_or_else(|_| "unknown".into());
-                    let text = format!("Default harness for new topics: {cur}. Pick the app new sessions start on:");
+                    let cur = self.run_script(&script, &["chat-default".to_string(), route.clone()]).await.unwrap_or_else(|_| "unknown".into());
+                    let text = format!("Default harness for this chat: {cur}. Pick the app new topics here start on:");
                     (cur, text)
                 } else {
                     let cur = self.run_script(&script, &["show".to_string(), route]).await.unwrap_or_else(|_| "unknown".into());
@@ -739,7 +1073,7 @@ impl App {
                 extra["reply_markup"] = json!({ "inline_keyboard": self.harness_rows(&current, is_default).await });
                 let _ = self.tg.send_message(&chat, &text, extra).await;
             } else if is_default {
-                let out = self.run_script(&script, &["default".to_string(), arg]).await.unwrap_or_else(|_| "failed (unknown harness?)".into());
+                let out = self.run_script(&script, &["chat-default".to_string(), route, arg]).await.unwrap_or_else(|_| "failed (unknown harness?)".into());
                 let _ = self.tg.send_message(&chat, &format!("Default harness: {out}"), extra).await;
             } else {
                 let out = self.run_script(&script, &["set".to_string(), route, arg]).await.unwrap_or_else(|_| "failed (unknown harness?)".into());
@@ -761,6 +1095,54 @@ impl App {
                 extra["reply_markup"] = json!({ "inline_keyboard": rows });
                 let _ = self.tg.send_message(&chat, &format!("{what} for this topic's session:"), extra).await;
             }
+        } else if name == "status" {
+            let text = match self.dashboard("/api/brief", false, 15).await {
+                Ok(v) => v["text"].as_str().unwrap_or("dashboard returned no text").to_string(),
+                Err(e) => format!("Dashboard unreachable: {e}"),
+            };
+            let _ = self.tg.send_message(&chat, &text, extra).await;
+        } else if name == "speedtest" {
+            let want = msg["text"].as_str().unwrap_or("").split_whitespace().nth(1).unwrap_or("semar").to_lowercase();
+            let host = ["semar", "bagong", "kresna"].iter().find(|h| **h == want).copied().unwrap_or("semar");
+            let _ = self.tg.send_message(&chat, &format!("Running speedtest on {host} (up to a minute)…"), extra.clone()).await;
+            let text = match self.dashboard(&format!("/api/speedtest/run/{host}"), true, 120).await {
+                Ok(v) if v["error"].as_str().is_some() => format!("{host} speedtest failed: {}", v["error"].as_str().unwrap_or("unknown error")),
+                Ok(v) => {
+                    let n = |k: &str, unit: &str| v[k].as_f64().map(|x| format!("{x:.1}{unit}")).unwrap_or_else(|| "–".into());
+                    format!("{host}: ↓ {} ↑ {} · {} ms ping", n("download_mbps", ""), n("upload_mbps", ""), n("ping_ms", ""))
+                }
+                Err(e) => format!("{host} speedtest failed: {e}"),
+            };
+            let _ = self.tg.send_message(&chat, &text, extra).await;
+        } else if name == "ack" {
+            // Keys are the alert keys shown by /status (disk-kresna, n8n-silent-…), so
+            // anything outside that alphabet is dropped rather than sent as a query.
+            let key: Option<String> = msg["text"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect())
+                .filter(|s: &String| !s.is_empty());
+            let path = match &key {
+                Some(k) => format!("/api/alerts/ack?key={k}"),
+                None => "/api/alerts/ack".to_string(),
+            };
+            let text = match self.dashboard(&path, true, 15).await {
+                Ok(v) => {
+                    let acked: Vec<String> = v["acked"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+                    let until = v["until_local"].as_str().unwrap_or("later");
+                    if !acked.is_empty() {
+                        format!("Acked until {until}: {}", acked.join(", "))
+                    } else if let Some(k) = &key {
+                        format!("Nothing firing as '{k}'. /status lists the active keys.")
+                    } else {
+                        "Nothing is firing — no alerts to ack.".to_string()
+                    }
+                }
+                Err(e) => format!("Ack failed: {e}"),
+            };
+            let _ = self.tg.send_message(&chat, &text, extra).await;
         } else {
             let script = self.cfg.tg_dir.join("list-cwds");
             let rows: Vec<Vec<String>> = match tokio::time::timeout(Duration::from_secs(10), tokio::process::Command::new(&script).output()).await {
@@ -782,6 +1164,23 @@ impl App {
     async fn run_script(&self, script: &PathBuf, args: &[String]) -> Result<String, ()> {
         let o = tokio::time::timeout(Duration::from_secs(20), tokio::process::Command::new(script).args(args).output()).await.map_err(|_| ())?.map_err(|_| ())?;
         if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()) } else { Err(()) }
+    }
+
+    // The homelab dashboard owns the numbers, so /status just prints what /api/brief
+    // gives it and /speedtest asks the dashboard to run the test. Formatting lives in
+    // app/brief.py on kresna, not here: no router rebuild to change a line.
+    async fn dashboard(&self, path: &str, post: bool, secs: u64) -> Result<Value, String> {
+        let base = std::env::var("HOMELAB_DASHBOARD_URL").unwrap_or_else(|_| "https://home.nase-herring.ts.net".into());
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        let c = reqwest::Client::builder().timeout(Duration::from_secs(secs)).build().map_err(|e| e.to_string())?;
+        let req = if post { c.post(&url) } else { c.get(&url) };
+        let r = req.send().await.map_err(|e| e.to_string())?;
+        let status = r.status();
+        let v: Value = r.json().await.map_err(|e| format!("bad response: {e}"))?;
+        if !status.is_success() {
+            return Err(v["detail"].as_str().map(|s| s.to_string()).unwrap_or_else(|| format!("HTTP {status}")));
+        }
+        Ok(v)
     }
 
     // One button per supported harness, current one bulleted. `is_default` decides whether a tap
@@ -899,7 +1298,7 @@ impl App {
             let is_default = &c[1] == "hrd";
             let name = c[2].to_string();
             let args = if is_default {
-                vec!["default".to_string(), name.clone()]
+                vec!["chat-default".to_string(), route.clone(), name.clone()]
             } else {
                 vec!["set".to_string(), route.clone(), name.clone()]
             };
@@ -986,6 +1385,7 @@ impl App {
                         if st.clients.contains_key(&r) {
                             false
                         } else {
+                            st.ready.remove(&r);
                             st.clients.insert(r.clone(), Client { conn, tx: tx.clone(), bridge: true });
                             true
                         }
@@ -1016,8 +1416,21 @@ impl App {
                     owner = true;
                     self.attach_done(&r, "client");
                 }
-                Some("turn_done") if f["route"].is_string() => {
-                    let r = f["route"].as_str().unwrap().to_string();
+                // A topic renamed by something other than Telegram (sync-topic-titles renames DM topics to
+                // their session title): without this the router keeps the name it learned at creation and
+                // writes it back over routes.json on the next touch(), so `tg-routes` and a route's
+                // topic_title stayed "Media" while the real topic was called something else (2026-11-14).
+                Some("topic_rename") if f["chat"].is_string() && f["name"].is_string() => {
+                    let chat = f["chat"].as_str().unwrap_or_default().to_string();
+                    let thread = f["thread"].as_i64().or_else(|| f["thread"].as_str().and_then(|s| s.parse::<i64>().ok())).unwrap_or(0);
+                    let name = f["name"].as_str().unwrap_or_default().to_string();
+                    if !chat.is_empty() && !name.is_empty() {
+                        self.learn_topic(&chat, thread, Some(&name));
+                        self.set_route_title(&chat, thread, &name);
+                    }
+                    break;
+                }
+                Some("turn_done") if f["route"].is_string() => {                    let r = f["route"].as_str().unwrap().to_string();
                     let list = self.st.lock().unwrap().pending_ack.remove(&r).unwrap_or_default();
                     for (chat, m) in list {
                         let tg = self.tg.clone();
@@ -1046,6 +1459,7 @@ impl App {
                 let mut st = self.st.lock().unwrap();
                 if owner && st.clients.get(&r).map(|c| c.conn) == Some(conn) {
                     st.clients.remove(&r);
+                    st.ready.remove(&r);
                     true
                 } else {
                     false
@@ -1120,6 +1534,8 @@ async fn run() {
         access_file: access_file.clone(),
         is_static,
         tg_dir: home.join("pi-life/scripts/semar/telegram-session"),
+        transcribe_cmd: std::env::var("TELEGRAM_TRANSCRIBE_CMD").map(PathBuf::from).unwrap_or_else(|_| home.join("pi-life/scripts/semar/transcribe")),
+        transcribe_timeout: std::env::var("TELEGRAM_TRANSCRIBE_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(180),
         token: token.clone(),
         state_dir: state_dir.clone(),
     };
@@ -1135,8 +1551,25 @@ async fn run() {
         cfg,
     });
 
-    // socket server
-    let _ = std::fs::remove_file(&app.cfg.sock);
+    // socket server. Never clobber a live router's socket: unlinking the path while the real router
+    // still holds it leaves every bridge (Claude tg-bridge, the OpenCode daemon) pointed at a dead
+    // inode — the bot goes silently deaf while `systemctl` still says active and the file exists
+    // (2026-11-14 17:13: a hand-run `tg-router --help` unlinked it, then aborted on SIGABRT).
+    if app.cfg.sock.exists() {
+        match std::os::unix::net::UnixStream::connect(&app.cfg.sock) {
+            Ok(_) => {
+                eprintln!(
+                    "router: {} is already served by another tg-router — refusing to start (use systemctl --user status telegram-router)",
+                    app.cfg.sock.display()
+                );
+                std::process::exit(1);
+            }
+            // A stale file from a crashed router: safe to replace.
+            Err(_) => {
+                let _ = std::fs::remove_file(&app.cfg.sock);
+            }
+        }
+    }
     let listener = UnixListener::bind(&app.cfg.sock).expect("bind router socket");
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1152,6 +1585,18 @@ async fn run() {
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
                 }
+            }
+        });
+    }
+
+    // The inbox holds downloaded attachments; it is a cache (a session still has the file id), so
+    // old files go rather than accumulate at up to 20 MB a message.
+    {
+        let dir = app.cfg.inbox_dir.clone();
+        tokio::spawn(async move {
+            let n = enrich::prune_inbox(&dir, enrich::INBOX_TTL_DAYS);
+            if n > 0 {
+                eprintln!("router: pruned {n} inbox file(s) older than {} days", enrich::INBOX_TTL_DAYS);
             }
         });
     }
