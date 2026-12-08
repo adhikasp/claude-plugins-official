@@ -141,6 +141,12 @@ impl Session {
                     }
                 });
             }
+            ("notifications/claude/channel/turn_done", None) => {
+                // kelir's channel protocol reports the end of a turn as an MCP notification, not as the
+                // raw `turn_done` control frame Claude's Stop hook and the opencode plugin send. Both
+                // mean the same thing here, and it is what renames the topic now.
+                app.sync_topic_title(&self.route);
+            }
             ("ping", Some(id)) => self.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             ("tools/list", Some(id)) => self.send(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools() } })),
             ("tools/call", Some(id)) => {
@@ -339,6 +345,10 @@ impl Session {
             };
             sent_ids.push(r["message_id"].as_i64().unwrap_or(0));
         }
+        // A reply is as good a turn end as `turn_done` for a rename: a voice note's topic gets its name
+        // right after the first answer instead of waiting for the turn, and a kelir route whose shim
+        // predates the turn_done forward is still covered. Debounced in sync_topic_title.
+        app.sync_topic_title(&self.route);
         Ok(if sent_ids.len() == 1 {
             format!("sent (id: {})", sent_ids[0])
         } else {

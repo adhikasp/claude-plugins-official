@@ -79,6 +79,8 @@ pub struct State {
     pub seen: HashMap<String, Vec<String>>,
     /// route -> sender of the per-route enrichment worker (see `enqueue_dispatch`).
     pub dispatch_tx: HashMap<String, UnboundedSender<(RouteInfo, Value)>>,
+    /// route -> ms of the last topic-title sync fired for it, so a chatty turn fires one, not ten.
+    pub title_sync_at: HashMap<String, u64>,
 }
 
 pub struct App {
@@ -1430,7 +1432,8 @@ impl App {
                     }
                     break;
                 }
-                Some("turn_done") if f["route"].is_string() => {                    let r = f["route"].as_str().unwrap().to_string();
+                Some("turn_done") if f["route"].is_string() => {
+                    let r = f["route"].as_str().unwrap().to_string();
                     let list = self.st.lock().unwrap().pending_ack.remove(&r).unwrap_or_default();
                     for (chat, m) in list {
                         let tg = self.tg.clone();
@@ -1438,6 +1441,11 @@ impl App {
                             let _ = tg.react(&chat, m, None).await;
                         });
                     }
+                    // The turn is the one moment the session title is final, so this is where a topic
+                    // is renamed — every harness reports it (Claude and opencode send this frame, kelir's
+                    // channel session sends it through its shim). The timer stays as the safety net for
+                    // a frame that never arrived and for a title changed by hand.
+                    self.sync_topic_title(&r);
                     break;
                 }
                 Some("reacted") if route.is_some() => {
@@ -1484,6 +1492,37 @@ impl App {
         if !self.st.lock().unwrap().booting.contains(route) {
             self.flush_queue(route);
         }
+    }
+
+    /// Rename this route's topic from its session title, right after the turn instead of at the next
+    /// 2-minute sweep. `sync-topic-titles` is a full scan of ~700 routes (12 s), which is why it only
+    /// ran on a timer; with the route key it reads one route in under a second. Fire-and-forget: a
+    /// rename must never delay a turn or fail one.
+    fn sync_topic_title(&self, route: &str) {
+        {
+            let mut st = self.st.lock().unwrap();
+            let last = st.title_sync_at.get(route).copied().unwrap_or(0);
+            if now_ms().saturating_sub(last) < 20_000 {
+                return;
+            }
+            st.title_sync_at.insert(route.to_string(), now_ms());
+        }
+        let script = self.cfg.tg_dir.join("sync-topic-titles");
+        let route = route.to_string();
+        tokio::spawn(async move {
+            // A kelir/opencode session sets its title after the answer; a beat is cheaper than polling.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match tokio::process::Command::new(&script).arg(&route).output().await {
+                Ok(o) if o.status.success() => {
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    if let Some(line) = out.lines().find(|l| l.starts_with("renamed ")) {
+                        eprintln!("router: {line}");
+                    }
+                }
+                Ok(o) => eprintln!("router: topic rename for {route} failed ({}): {}", o.status, String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => eprintln!("router: topic rename for {route} would not start: {e}"),
+            }
+        });
     }
 
     pub fn clear_ack(&self, route: &str, chat: &str, msg: i64) {
