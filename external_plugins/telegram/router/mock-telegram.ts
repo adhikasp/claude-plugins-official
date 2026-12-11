@@ -14,7 +14,14 @@ export function startMock(port: number, token: string) {
       return new Response(files.get(p) ?? new Uint8Array(), { headers: { 'content-type': 'application/octet-stream' } })
     }
     if (!url.pathname.startsWith(`/bot${token}/`)) return Response.json({ ok: false, description: 'unauthorized' }, { status: 401 })
-    const body: any = await req.json().catch(() => ({}))
+    // Methods arrive either as JSON (the router) or as a form (the shell scripts' `curl --data-urlencode`),
+    // so a test can assert on what a script sent, not only on what the router sent.
+    const raw = await req.text()
+    let body: any = {}
+    try {
+      if (raw.trim().startsWith('{')) body = JSON.parse(raw)
+      else if (raw) body = Object.fromEntries(new URLSearchParams(raw))
+    } catch { body = {} }   // a multipart upload: nothing to assert on here
     if (method === 'getUpdates') {
       concurrent++; maxConcurrent = Math.max(maxConcurrent, concurrent)
       try {

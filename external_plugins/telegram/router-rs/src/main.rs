@@ -559,7 +559,7 @@ impl App {
                 let app = self.clone();
                 tokio::spawn(async move {
                     while let Some((info, mut params)) = rx.recv().await {
-                        app.enrich(&mut params).await;
+                        app.enrich(&info, &mut params).await;
                         app.dispatch_ready(&info, params);
                     }
                 });
@@ -573,7 +573,7 @@ impl App {
     }
 
     /// Make an inbound frame self-contained: local paths for what arrived, and words for audio.
-    async fn enrich(self: &Arc<Self>, params: &mut Value) {
+    async fn enrich(self: &Arc<Self>, info: &RouteInfo, params: &mut Value) {
         let meta = params["meta"].clone();
         let mut patch = Map::new();
         if let Some(p) = enrich::enrich_attachment(&self.tg, &self.cfg.inbox_dir, &meta, &self.cfg.transcribe_cmd, self.cfg.transcribe_timeout).await {
@@ -598,6 +598,65 @@ impl App {
             text.push_str(&line);
         }
         params["content"] = json!(text);
+        // The transcript is the first real words about this message, and it exists before any session
+        // has read it. Name the topic now instead of waiting for the turn to end (2026-12-11): a
+        // voice note that opens a DM topic otherwise sat on Telegram's implicit name ("Media") for the
+        // whole first answer. Detached: a rename must never hold a message back (audio without a
+        // transcript, a text message, a group route and a topic already named all skip it).
+        if let Some(t) = params["meta"]["transcript"].as_str().filter(|t| !t.trim().is_empty()) {
+            self.name_topic_early(info, t.to_string());
+        }
+    }
+
+    /// Name a DM topic from a voice note's transcript, a few seconds after the note arrived.
+    /// `sync-topic-titles --early` decides whether it may (topic still on a placeholder name), does the
+    /// naming and writes the result back, and the turn-end sync keeps its usual job of following the
+    /// session title afterwards. Fire-and-forget, one in flight per route.
+    fn name_topic_early(self: &Arc<Self>, info: &RouteInfo, transcript: String) {
+        if info.thread == 0 || !info.route.starts_with("dm:") {
+            return;
+        }
+        static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        {
+            let mut s = in_flight.lock().unwrap();
+            if !s.insert(info.route.clone()) {
+                return;
+            }
+        }
+        let script = self.cfg.tg_dir.join("sync-topic-titles");
+        let route = info.route.clone();
+        tokio::spawn(async move {
+            use std::process::Stdio;
+            let r = async {
+                let mut child = tokio::process::Command::new(&script)
+                    .arg(&route)
+                    .arg("--early")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let ok = stdin.write_all(transcript.as_bytes()).await;
+                    drop(stdin);
+                    if ok.is_err() {
+                        return Ok::<_, std::io::Error>(String::new());
+                    }
+                }
+                let out = child.wait_with_output().await?;
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+            .await;
+            in_flight.lock().unwrap().remove(&route);
+            match r {
+                Ok(out) => {
+                    if let Some(line) = out.lines().find(|l| l.starts_with("renamed ")) {
+                        eprintln!("router: {line} (from the voice note, before the turn)");
+                    }
+                }
+                Err(e) => eprintln!("router: early topic naming for {route} would not start: {e}"),
+            }
+        });
     }
 
     /// Deliver an enriched frame: the path every inbound message took before enrichment moved here.
@@ -1572,7 +1631,7 @@ async fn run() {
         routes_file: std::env::var("TELEGRAM_ROUTES_FILE").map(PathBuf::from).unwrap_or_else(|_| state_dir.join("routes.json")),
         access_file: access_file.clone(),
         is_static,
-        tg_dir: home.join("pi-life/scripts/semar/telegram-session"),
+        tg_dir: std::env::var("TELEGRAM_TG_DIR").map(PathBuf::from).unwrap_or_else(|_| home.join("pi-life/scripts/semar/telegram-session")),
         transcribe_cmd: std::env::var("TELEGRAM_TRANSCRIBE_CMD").map(PathBuf::from).unwrap_or_else(|_| home.join("pi-life/scripts/semar/transcribe")),
         transcribe_timeout: std::env::var("TELEGRAM_TRANSCRIBE_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(180),
         token: token.clone(),
