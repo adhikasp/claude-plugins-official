@@ -100,7 +100,16 @@ mock.push({ message_id: ++mid, date: 1700000000, from: user, chat: { id: 2, type
 await Bun.sleep(1500)
 assert.equal(edits().length, 1); ok('a voice note outside a topic is not renamed')
 
-// 6. a second voice note on the same route does not rename twice
+// 6. a second voice note on the same route does not rename twice. Telegram rides the *creation* name
+// along in `reply_to_message` on every later message of the topic, so the registry title is back to
+// `Media` by the time the next note lands; the guard has to be the route's own `synced-name`.
+const creationEcho = { message_id: 400, date: 1700000000, from: user, chat, is_topic_message: true,
+  message_thread_id: 77, forum_topic_created: { name: 'Media', icon_color: 7322096 } }
+mock.push(dmTopic(77, { text: 'satu lagi', reply_to_message: creationEcho }))
+await until(() => inbox.length >= 3)
+await Bun.sleep(600)
+assert.equal(JSON.parse(readFileSync(join(STATE, 'routes.json'), 'utf8'))['dm:1:77'].title, 'Door Sensor Status Check')
+ok('an echoed creation name does not undo the rename in the registry')
 mock.push(dmTopic(77, { voice: { file_id: 'VOICE1', file_unique_id: 'u4', file_size: 4, mime_type: 'audio/ogg' } }))
 await Bun.sleep(1500)
 assert.equal(edits().length, 1); ok('one rename per topic')

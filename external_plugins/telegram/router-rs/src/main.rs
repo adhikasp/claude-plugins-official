@@ -351,14 +351,25 @@ pub struct RouteInfo {
 }
 
 impl App {
-    fn learn_topic(&self, chat: &str, thread: i64, name: Option<&str>) {
+    /// Telegram tells us a topic's name at creation (`forum_topic_created`, also echoed inside
+    /// `reply_to_message` on every later message of that topic) and when it is renamed
+    /// (`forum_topic_edited`, our own `topic_rename` frame). Only a rename may replace a name we
+    /// already know: the echoed creation name is whatever Telegram picked from the first message
+    /// ("Media" for a voice note), and re-learning it undid every rename on the next message, so
+    /// `topics.json`/`routes.json` read "Media" again and the topic was re-titled by every new
+    /// voice note (2026-12-14).
+    fn learn_topic(&self, chat: &str, thread: i64, name: Option<&str>, overwrite: bool) {
         let Some(name) = name else { return };
         if thread == 0 {
             return;
         }
         let mut st = self.st.lock().unwrap();
         let t = thread.to_string();
-        if st.topics.get(chat).and_then(|c| c.get(&t)).and_then(|v| v.as_str()) == Some(name) {
+        let known = st.topics.get(chat).and_then(|c| c.get(&t)).and_then(|v| v.as_str());
+        if known == Some(name) {
+            return;
+        }
+        if known.is_some() && !overwrite {
             return;
         }
         let entry = st.topics.entry(chat.to_string()).or_insert_with(|| json!({}));
@@ -385,7 +396,9 @@ impl App {
         if thread != 0 && self.st.lock().unwrap().dead_threads.contains(&format!("{chat}:{thread}")) {
             thread = 0; // dissolved topic (Telegram's private-topic regression): use the root session
         }
-        self.learn_topic(&chat, thread, msg["reply_to_message"]["forum_topic_created"]["name"].as_str());
+        // The same creation name rides along in `reply_to_message` on every message of the topic:
+        // useful to learn a topic we first saw mid-life, never allowed to overwrite a rename.
+        self.learn_topic(&chat, thread, msg["reply_to_message"]["forum_topic_created"]["name"].as_str(), false);
         let topic_title = |app: &App| -> Option<String> {
             if thread == 0 {
                 return None;
@@ -901,7 +914,7 @@ impl App {
             let allowed = a.groups.contains_key(&chat) || (msg["chat"]["type"] == "private" && a.allow_from.contains(&sender));
             if allowed {
                 let thread = if key == "forum_topic_created" { msg["message_thread_id"].as_i64().or(msg["message_id"].as_i64()) } else { msg["message_thread_id"].as_i64() };
-                self.learn_topic(&chat, thread.unwrap_or(0), msg[key]["name"].as_str());
+                self.learn_topic(&chat, thread.unwrap_or(0), msg[key]["name"].as_str(), key == "forum_topic_edited");
                 // Telegram DM topics: a user message that starts a topic arrives as a
                 // thread-less message right after this service update. Remember the new
                 // topic so promote_pending_topic() can attach the opener to it.
@@ -1486,7 +1499,7 @@ impl App {
                     let thread = f["thread"].as_i64().or_else(|| f["thread"].as_str().and_then(|s| s.parse::<i64>().ok())).unwrap_or(0);
                     let name = f["name"].as_str().unwrap_or_default().to_string();
                     if !chat.is_empty() && !name.is_empty() {
-                        self.learn_topic(&chat, thread, Some(&name));
+                        self.learn_topic(&chat, thread, Some(&name), true);
                         self.set_route_title(&chat, thread, &name);
                     }
                     break;
