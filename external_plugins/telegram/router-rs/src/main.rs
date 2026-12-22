@@ -6,6 +6,7 @@ mod access;
 mod enrich;
 mod md;
 mod mcp;
+mod status;
 mod tg;
 
 use access::Access;
@@ -672,6 +673,50 @@ impl App {
         });
     }
 
+    /// One short silent line per owner DM message naming the harness, provider and model that is actually
+    /// answering (see `status.rs`). Detached and best effort: it never holds a message back, and it is
+    /// built only for the verified owner when `route-status.owner` opts the router in, only once per route (the first inbound message of a new topic, claimed durably) and only if it ends up auto-pinned.
+    fn announce_status(self: &Arc<Self>, info: &RouteInfo, meta: &Value) {
+        let env = status::Env::from_env();
+        if !status::is_owner_dm(&env, &info.route, meta) || !status::claim_new_route(&env, &info.route) {
+            return;
+        }
+        let (tg, chat, thread, route) = (self.tg.clone(), info.chat.clone(), info.thread, info.route.clone());
+        tokio::spawn(async move {
+            // The auto-pin marker (`harness-auto`) is written by spawn-route, after this message was
+            // dispatched, so a brand-new route has none yet: wait for it. A manual `harness`, or no marker
+            // by the end of the wait (an established route nobody auto-pinned), means no line at all.
+            let mut best: Option<status::Status> = None;
+            let tries = std::env::var("TELEGRAM_STATUS_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(30_000) / 500 + 1;
+            for _ in 0..tries {
+                if status::is_manual(&env, &route) {
+                    return;
+                }
+                if status::is_auto_pinned(&env, &route) {
+                    let (e, r) = (env.clone(), route.clone());
+                    let s = tokio::task::spawn_blocking(move || status::resolve(&e, &r)).await.ok().flatten();
+                    if s.as_ref().map(|s| s.live).unwrap_or(false) {
+                        best = s;
+                        break;
+                    }
+                    best = s.or(best);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            if status::is_manual(&env, &route) || !status::is_auto_pinned(&env, &route) {
+                return;
+            }
+            let line = best.map(|s| s.line()).unwrap_or_else(|| "↳ harness unknown (not running)".into());
+            let mut extra = json!({ "disable_notification": true });
+            if thread != 0 {
+                extra["message_thread_id"] = json!(thread);
+            }
+            if let Err(e) = tg.send_message(&chat, &line, extra).await {
+                eprintln!("router: status line for {route} not sent: {e}");
+            }
+        });
+    }
+
     /// Deliver an enriched frame: the path every inbound message took before enrichment moved here.
     fn dispatch_ready(self: &Arc<Self>, info: &RouteInfo, params: Value) {
         {
@@ -681,6 +726,7 @@ impl App {
             if meta["image_path"].is_string() { t = format!("[photo] {t}"); }
             log_history(&info.route, "in", meta["user"].as_str().unwrap_or("?"), &t, meta["message_id"].as_str(), meta["ts"].as_str().unwrap_or(""));
         }
+        self.announce_status(info, &params["meta"]);
         let frame = json!({ "type": "inbound", "params": params });
         let need_spawn = {
             let mut st = self.st.lock().unwrap();

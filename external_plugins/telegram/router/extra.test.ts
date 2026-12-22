@@ -95,12 +95,12 @@ assert.equal(inbox.length, 2); ok('/effort keyboard, separate from /model')
 mock.calls.length = 0
 mock.push(dm('/harness-default'))
 await waitText('default harness for this chat'); kb = at('default harness for this chat').reply_markup.inline_keyboard
-assert.equal(kb.map(r => r[0].callback_data).join(','), 'hrd:claude,hrd:opencode,hrd:kelir')
+assert.equal(kb.map(r => r[0].callback_data).join(','), 'hrd:claude,hrd:opencode,hrd:kelir,hrd:codex')
 assert.equal(inbox.length, 2); ok('/harness-default (hyphen, no bot_command entity) is a command, not chat')
 mock.calls.length = 0
 mock.push(dm('/harness'))
 await waitText('harness for this topic'); kb = at('harness for this topic').reply_markup.inline_keyboard
-assert.equal(kb.map(r => r[0].callback_data).join(','), 'hrn:claude,hrn:opencode,hrn:kelir')
+assert.equal(kb.map(r => r[0].callback_data).join(','), 'hrn:claude,hrn:opencode,hrn:kelir,hrn:codex')
 assert.equal(inbox.length, 2); ok('/harness is this topic (hrn), /harness-default is the fallback (hrd)')
 
 // 8. strangers and unknown commands
