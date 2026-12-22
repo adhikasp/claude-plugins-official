@@ -14,6 +14,8 @@
 use crate::tg::Tg;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Audio kinds worth transcribing. `video_note` is a round selfie video whose sound is usually the
@@ -76,29 +78,130 @@ pub async fn fetch(tg: &Tg, inbox_dir: &Path, file_id: &str, size: Option<i64>, 
     Ok(Some(path))
 }
 
+/// The variable `transcribe` reads its API key from. When it is set, the script skips its own vault
+/// fetch, which costs 3-5 s per voice note (measured 2026-12-22).
+const VOICE_KEY_VAR: &str = "OPENROUTER_VOICE_API_KEY";
+const VOICE_KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const VOICE_KEY_RETRY_SECS: [u64; 3] = [5, 30, 120];
+
+/// The transcription key, fetched from the vault once and held in memory only. It is never logged,
+/// written to disk or put in the router's own environment (every spawned session would inherit it);
+/// the `transcribe` child is the only process that gets it. Without a held key nothing breaks:
+/// `transcribe` fetches one itself, just slower.
+pub struct VoiceKey {
+    cmd: Option<String>,
+    value: Mutex<Option<String>>,
+    fetching: AtomicBool,
+}
+
+impl VoiceKey {
+    /// `cmd` is a shell command that prints the key on stdout; `None` or empty turns this off.
+    pub fn new(cmd: Option<String>) -> Arc<Self> {
+        Arc::new(Self { cmd: cmd.filter(|c| !c.trim().is_empty()), value: Mutex::new(None), fetching: AtomicBool::new(false) })
+    }
+
+    fn get(&self) -> Option<String> {
+        self.value.lock().unwrap().clone()
+    }
+
+    /// Forget `bad`, unless a newer key has already replaced it.
+    fn reject(&self, bad: &str) {
+        let mut v = self.value.lock().unwrap();
+        if v.as_deref() == Some(bad) {
+            *v = None;
+        }
+    }
+
+    /// Fetch the key in the background if none is held. A few retries cover a boot where the vault
+    /// or the network is not up yet; after that the next voice note asks again.
+    pub fn refresh(self: &Arc<Self>) {
+        let Some(cmd) = self.cmd.clone() else { return };
+        if self.get().is_some() || self.fetching.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut waits = VOICE_KEY_RETRY_SECS.iter();
+            loop {
+                match fetch_key(&cmd).await {
+                    Ok(k) => {
+                        *me.value.lock().unwrap() = Some(k);
+                        eprintln!("router: voice key held in memory");
+                        break;
+                    }
+                    Err(e) => eprintln!("router: voice key fetch failed: {e}"),
+                }
+                let Some(s) = waits.next() else { break };
+                tokio::time::sleep(Duration::from_secs(*s)).await;
+            }
+            me.fetching.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
+/// Errors name the exit status and stderr, never stdout: that is where the key is.
+async fn fetch_key(cmd: &str) -> Result<String, String> {
+    let run = tokio::process::Command::new("sh").arg("-c").arg(cmd).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(VOICE_KEY_FETCH_TIMEOUT, run)
+        .await
+        .map_err(|_| format!("timed out after {}s", VOICE_KEY_FETCH_TIMEOUT.as_secs()))?
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{}: {}", out.status, err.trim().lines().last().unwrap_or("").chars().take(200).collect::<String>()));
+    }
+    let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return Err("the command did not print a single key".into());
+    }
+    Ok(key)
+}
+
 /// Run the transcription command on a local audio file. The command is a script path (default
 /// `~/pi-life/scripts/semar/transcribe`, cloud STT); the contract is "print the transcript on
 /// stdout", which is what the harnesses used before this moved in here.
 ///
 /// Failure is never fatal: the frame just goes out without a transcript, and the instructions tell
 /// the session to fall back to `download_attachment` + `transcribe`.
-pub async fn transcribe(cmd: &Path, audio: &Path, timeout_secs: u64) -> Result<String, String> {
+///
+/// A held key the API refuses (it was rotated) is dropped and the note retried once without it, so
+/// the script fetches the current one; the router refetches its own copy in the background.
+pub async fn transcribe(cmd: &Path, audio: &Path, timeout_secs: u64, voice_key: &Arc<VoiceKey>) -> Result<String, String> {
     if !cmd.exists() {
         return Err(format!("no transcription command at {}", cmd.display()));
     }
-    let out = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        tokio::process::Command::new(cmd).arg(audio).output(),
-    )
-    .await
-    .map_err(|_| format!("transcription timed out after {timeout_secs}s"))?
-    .map_err(|e| format!("cannot run {}: {e}", cmd.display()))?;
+    let held = voice_key.get();
+    let mut out = run_transcribe(cmd, audio, timeout_secs, held.as_deref()).await?;
+    if let Some(k) = held.filter(|_| !out.status.success() && key_refused(&out.stderr)) {
+        eprintln!("router: the held voice key was refused, retrying with a fresh one");
+        voice_key.reject(&k);
+        out = run_transcribe(cmd, audio, timeout_secs, None).await?;
+    }
+    voice_key.refresh(); // no-op while a key is held
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || text.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("transcription failed: {}", err.trim().chars().take(200).collect::<String>()));
     }
     Ok(text)
+}
+
+async fn run_transcribe(cmd: &Path, audio: &Path, timeout_secs: u64, key: Option<&str>) -> Result<std::process::Output, String> {
+    let mut c = tokio::process::Command::new(cmd);
+    c.arg(audio);
+    if let Some(k) = key {
+        c.env(VOICE_KEY_VAR, k);
+    }
+    tokio::time::timeout(Duration::from_secs(timeout_secs), c.output())
+        .await
+        .map_err(|_| format!("transcription timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("cannot run {}: {e}", cmd.display()))
+}
+
+/// urllib's wording for a rejected key, which `transcribe` leaves on stderr.
+fn key_refused(stderr: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(stderr);
+    s.contains("HTTP Error 401") || s.contains("HTTP Error 403")
 }
 
 /// True when this attachment kind is audio the router should transcribe.
@@ -112,7 +215,7 @@ pub fn is_audio(kind: &str, mime: &str) -> bool {
 ///
 /// Returning a patch rather than mutating keeps the caller (a per-route worker in `main.rs`) in
 /// charge of the frame and leaves this function testable without a live Bot API beyond `Tg`.
-pub async fn enrich_attachment(tg: &Tg, inbox_dir: &Path, meta: &Value, transcribe_cmd: &Path, timeout_secs: u64) -> Option<Map<String, Value>> {
+pub async fn enrich_attachment(tg: &Tg, inbox_dir: &Path, meta: &Value, transcribe_cmd: &Path, timeout_secs: u64, voice_key: &Arc<VoiceKey>) -> Option<Map<String, Value>> {
     let kind = meta["attachment_kind"].as_str().unwrap_or("");
     let mime = meta["attachment_mime"].as_str().unwrap_or("");
     let file_id = meta["attachment_file_id"].as_str().unwrap_or("");
@@ -150,7 +253,7 @@ pub async fn enrich_attachment(tg: &Tg, inbox_dir: &Path, meta: &Value, transcri
         // transcribe it itself. Say so instead of failing the message.
         return if patch.is_empty() { None } else { Some(patch) };
     };
-    match transcribe(transcribe_cmd, &path, timeout_secs).await {
+    match transcribe(transcribe_cmd, &path, timeout_secs, voice_key).await {
         Ok(text) => {
             patch.insert("transcript".into(), Value::String(text));
         }

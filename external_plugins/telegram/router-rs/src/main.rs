@@ -88,6 +88,7 @@ pub struct App {
     pub tg: tg::Tg,
     pub cfg: Cfg,
     pub boot_access: Option<Access>,
+    pub voice_key: Arc<enrich::VoiceKey>,
     pub bot_username: Mutex<String>,
     pub st: Mutex<State>,
 }
@@ -206,7 +207,6 @@ fn save_json(file: &PathBuf, v: &Map<String, Value>) {
         }
     }
 }
-
 
 /// Directory holding one folder per route (`routes/<slug>/`); `spawn-route` writes the route state
 /// there, so the router's own per-route files (history, pending) live beside it.
@@ -590,7 +590,7 @@ impl App {
     async fn enrich(self: &Arc<Self>, info: &RouteInfo, params: &mut Value) {
         let meta = params["meta"].clone();
         let mut patch = Map::new();
-        if let Some(p) = enrich::enrich_attachment(&self.tg, &self.cfg.inbox_dir, &meta, &self.cfg.transcribe_cmd, self.cfg.transcribe_timeout).await {
+        if let Some(p) = enrich::enrich_attachment(&self.tg, &self.cfg.inbox_dir, &meta, &self.cfg.transcribe_cmd, self.cfg.transcribe_timeout, &self.voice_key).await {
             patch = p;
         }
         if let Some(m) = params["meta"].as_object_mut() {
@@ -1091,7 +1091,6 @@ impl App {
                 });
             }
         }
-
 
         let reply_to = msg.get("reply_to_message").filter(|r| r.get("forum_topic_created").is_none());
         let reply_text = reply_to
@@ -1703,6 +1702,8 @@ async fn run() {
     let app = Arc::new(App {
         tg: tg::Tg::new(&api_root, &token),
         boot_access: if is_static { Some(Access::load(&access_file)) } else { None },
+        // Opt-in, set by the service unit: unset (the tests) means `transcribe` finds its own key.
+        voice_key: enrich::VoiceKey::new(std::env::var("TELEGRAM_VOICE_KEY_CMD").ok()),
         bot_username: Mutex::new(String::new()),
         st: Mutex::new(st),
         cfg,
@@ -1745,6 +1746,8 @@ async fn run() {
             }
         });
     }
+
+    app.voice_key.refresh();
 
     // The inbox holds downloaded attachments; it is a cache (a session still has the file id), so
     // old files go rather than accumulate at up to 20 MB a message.
