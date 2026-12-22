@@ -47,8 +47,11 @@ Access is managed by the /telegram:access skill — the user runs it in their te
 const FORMAT_DESC: &str = "Rendering mode. 'markdownv2' enables Telegram formatting (bold, italic, code, links). Caller must escape special chars per MarkdownV2 rules. Default 'markdown' (also 'text'): write normal Markdown (**bold**, _italic_, `code`, [l](u), - bullets) and it is converted + escaped for you. 'plain' sends raw text with no formatting.";
 
 fn tools() -> Value {
+    // Loaded upfront in Claude Code: deferred tools cost every new session a ToolSearch turn before its first reply.
+    let always = json!({ "anthropic/alwaysLoad": true });
     json!([
       { "name": "reply",
+        "_meta": always,
         "description": "Reply on Telegram. Pass chat_id from the inbound message. Optionally pass reply_to (message_id) for threading, and files (absolute paths) to attach images or documents.",
         "inputSchema": { "type": "object", "properties": {
             "chat_id": { "type": "string" }, "text": { "type": "string" },
@@ -58,12 +61,15 @@ fn tools() -> Value {
             "format": { "type": "string", "enum": ["markdown", "markdownv2", "plain", "text"], "description": FORMAT_DESC } },
           "required": ["chat_id", "text"] } },
       { "name": "react",
+        "_meta": always,
         "description": "Add an emoji reaction to a Telegram message. Telegram only accepts a fixed whitelist (👍 👎 ❤ 🔥 👀 🎉 etc) — non-whitelisted emoji will be rejected.",
         "inputSchema": { "type": "object", "properties": { "chat_id": { "type": "string" }, "message_id": { "type": "string" }, "emoji": { "type": "string" } }, "required": ["chat_id", "message_id", "emoji"] } },
       { "name": "download_attachment",
+        "_meta": always,
         "description": "Download a file attachment from a Telegram message to the local inbox. Use when the inbound <channel> meta shows attachment_file_id. Returns the local file path ready to Read. Telegram caps bot downloads at 20MB.",
         "inputSchema": { "type": "object", "properties": { "file_id": { "type": "string", "description": "The attachment_file_id from inbound meta" } }, "required": ["file_id"] } },
       { "name": "edit_message",
+        "_meta": always,
         "description": "Edit a message the bot previously sent. Useful for interim progress updates. Edits don't trigger push notifications — send a new reply when a long task completes so the user's device pings.",
         "inputSchema": { "type": "object", "properties": { "chat_id": { "type": "string" }, "message_id": { "type": "string" }, "text": { "type": "string" },
             "format": { "type": "string", "enum": ["markdown", "markdownv2", "plain", "text"], "description": FORMAT_DESC } },

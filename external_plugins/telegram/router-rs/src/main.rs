@@ -772,7 +772,7 @@ impl App {
             if let Ok(mut c) = child {
                 let _ = c.wait().await;
             }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // No settling delay: flush_queue holds frames for a bridge client until mcp.rs marks it ready.
             app2.st.lock().unwrap().booting.remove(&route2);
             app2.flush_queue(&route2);
         });

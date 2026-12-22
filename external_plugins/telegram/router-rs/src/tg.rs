@@ -6,6 +6,8 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct Tg {
     http: reqwest::Client,
+    /// File transfers: own HTTP/1.1 connections, so a big upload never shares the API calls' connection.
+    files: reqwest::Client,
     base: String,
     file_base: String,
 }
@@ -13,7 +15,16 @@ pub struct Tg {
 impl Tg {
     pub fn new(api_root: &str, token: &str) -> Tg {
         Tg {
-            http: reqwest::Client::builder().pool_idle_timeout(Duration::from_secs(60)).build().expect("http client"),
+            // HTTP/2: every call shares the connection the getUpdates long poll keeps open, so a reply never
+            // pays the ~330 ms TCP + TLS setup. Pings notice a dead connection within ~30 s.
+            http: reqwest::Client::builder()
+                .pool_idle_timeout(Duration::from_secs(300))
+                .http2_keep_alive_interval(Duration::from_secs(20))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true)
+                .build()
+                .expect("http client"),
+            files: reqwest::Client::builder().http1_only().pool_idle_timeout(Duration::from_secs(60)).build().expect("file client"),
             base: format!("{api_root}/bot{token}"),
             file_base: format!("{api_root}/file/bot{token}"),
         }
@@ -59,7 +70,7 @@ impl Tg {
         }
         form = form.part(field.to_string(), multipart::Part::bytes(bytes).file_name(name));
         let r = self
-            .http
+            .files
             .post(format!("{}/{}", self.base, method))
             .timeout(Duration::from_secs(300))
             .multipart(form)
@@ -72,7 +83,7 @@ impl Tg {
 
     pub async fn download(&self, file_path: &str) -> Result<Vec<u8>, String> {
         let r = self
-            .http
+            .files
             .get(format!("{}/{}", self.file_base, file_path))
             .timeout(Duration::from_secs(120))
             .send()
