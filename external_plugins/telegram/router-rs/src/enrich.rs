@@ -157,6 +157,13 @@ async fn fetch_key(cmd: &str) -> Result<String, String> {
     Ok(key)
 }
 
+/// Where a voice note was sent (the route slug) and the username of who sent it.
+#[derive(Clone, Copy)]
+pub struct Said<'a> {
+    pub chat: &'a str,
+    pub who: &'a str,
+}
+
 /// Run the transcription command on a local audio file. The command is a script path (default
 /// `~/pi-life/scripts/semar/transcribe`, cloud STT); the contract is "print the transcript on
 /// stdout", which is what the harnesses used before this moved in here.
@@ -165,17 +172,23 @@ async fn fetch_key(cmd: &str) -> Result<String, String> {
 /// the session to fall back to `download_attachment` + `transcribe`.
 ///
 /// A held key the API refuses (it was rotated) is dropped and the note retried once without it, so
-/// the script fetches the current one; the router refetches its own copy in the background.
-pub async fn transcribe(cmd: &Path, audio: &Path, timeout_secs: u64, voice_key: &Arc<VoiceKey>) -> Result<String, String> {
+/// the script fetches the current one; the router refetches its own copy in the background. A note
+/// that got its transcript anyway (only the optional fix-up call was refused) is not retried.
+///
+/// `said` names the chat the note was sent to and who sent it. The script gets both as `STT_CHAT`
+/// and `STT_WHO`, so it can use that chat to correct misheard words.
+pub async fn transcribe(cmd: &Path, audio: &Path, timeout_secs: u64, voice_key: &Arc<VoiceKey>, said: Said<'_>) -> Result<String, String> {
     if !cmd.exists() {
         return Err(format!("no transcription command at {}", cmd.display()));
     }
     let held = voice_key.get();
-    let mut out = run_transcribe(cmd, audio, timeout_secs, held.as_deref()).await?;
-    if let Some(k) = held.filter(|_| !out.status.success() && key_refused(&out.stderr)) {
-        eprintln!("router: the held voice key was refused, retrying with a fresh one");
+    let mut out = run_transcribe(cmd, audio, timeout_secs, held.as_deref(), said).await?;
+    if let Some(k) = held.filter(|_| key_refused(&out.stderr)) {
         voice_key.reject(&k);
-        out = run_transcribe(cmd, audio, timeout_secs, None).await?;
+        if !out.status.success() {
+            eprintln!("router: the held voice key was refused, retrying with a fresh one");
+            out = run_transcribe(cmd, audio, timeout_secs, None, said).await?;
+        }
     }
     voice_key.refresh(); // no-op while a key is held
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -186,9 +199,9 @@ pub async fn transcribe(cmd: &Path, audio: &Path, timeout_secs: u64, voice_key: 
     Ok(text)
 }
 
-async fn run_transcribe(cmd: &Path, audio: &Path, timeout_secs: u64, key: Option<&str>) -> Result<std::process::Output, String> {
+async fn run_transcribe(cmd: &Path, audio: &Path, timeout_secs: u64, key: Option<&str>, said: Said<'_>) -> Result<std::process::Output, String> {
     let mut c = tokio::process::Command::new(cmd);
-    c.arg(audio);
+    c.arg(audio).env("STT_CHAT", said.chat).env("STT_WHO", said.who);
     if let Some(k) = key {
         c.env(VOICE_KEY_VAR, k);
     }
@@ -215,7 +228,7 @@ pub fn is_audio(kind: &str, mime: &str) -> bool {
 ///
 /// Returning a patch rather than mutating keeps the caller (a per-route worker in `main.rs`) in
 /// charge of the frame and leaves this function testable without a live Bot API beyond `Tg`.
-pub async fn enrich_attachment(tg: &Tg, inbox_dir: &Path, meta: &Value, transcribe_cmd: &Path, timeout_secs: u64, voice_key: &Arc<VoiceKey>) -> Option<Map<String, Value>> {
+pub async fn enrich_attachment(tg: &Tg, inbox_dir: &Path, meta: &Value, transcribe_cmd: &Path, timeout_secs: u64, voice_key: &Arc<VoiceKey>, chat: &str) -> Option<Map<String, Value>> {
     let kind = meta["attachment_kind"].as_str().unwrap_or("");
     let mime = meta["attachment_mime"].as_str().unwrap_or("");
     let file_id = meta["attachment_file_id"].as_str().unwrap_or("");
@@ -253,7 +266,8 @@ pub async fn enrich_attachment(tg: &Tg, inbox_dir: &Path, meta: &Value, transcri
         // transcribe it itself. Say so instead of failing the message.
         return if patch.is_empty() { None } else { Some(patch) };
     };
-    match transcribe(transcribe_cmd, &path, timeout_secs, voice_key).await {
+    let said = Said { chat, who: meta["user"].as_str().unwrap_or("") };
+    match transcribe(transcribe_cmd, &path, timeout_secs, voice_key, said).await {
         Ok(text) => {
             patch.insert("transcript".into(), Value::String(text));
         }
@@ -303,6 +317,25 @@ mod tests {
         assert_eq!(prune_inbox(&dir, INBOX_TTL_DAYS), 1);
         assert!(!old.exists());
         assert!(new.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn transcribe_tells_the_chat_and_drops_a_refused_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tg-enrich-said-{}", crate::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = dir.join("transcribe");
+        let script = format!("#!/bin/sh\necho \"$STT_CHAT $STT_WHO ${VOICE_KEY_VAR}\"\necho 'stt-fix: HTTP Error 401: no' >&2\necho x >>{}/runs\n", dir.display());
+        std::fs::write(&cmd, script).unwrap();
+        std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let key = VoiceKey::new(None);
+        *key.value.lock().unwrap() = Some("k1".into());
+        let said = Said { chat: "dm-1-2", who: "someone" };
+        let text = transcribe(&cmd, &dir.join("a.oga"), 10, &key, said).await.unwrap();
+        assert_eq!(text, "dm-1-2 someone k1");
+        assert_eq!(key.get(), None);
+        assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap(), "x\n", "a note that has its words is not run again");
         std::fs::remove_dir_all(&dir).ok();
     }
 

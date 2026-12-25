@@ -590,7 +590,7 @@ impl App {
     async fn enrich(self: &Arc<Self>, info: &RouteInfo, params: &mut Value) {
         let meta = params["meta"].clone();
         let mut patch = Map::new();
-        if let Some(p) = enrich::enrich_attachment(&self.tg, &self.cfg.inbox_dir, &meta, &self.cfg.transcribe_cmd, self.cfg.transcribe_timeout, &self.voice_key).await {
+        if let Some(p) = enrich::enrich_attachment(&self.tg, &self.cfg.inbox_dir, &meta, &self.cfg.transcribe_cmd, self.cfg.transcribe_timeout, &self.voice_key, &route_slug(&info.route)).await {
             patch = p;
         }
         if let Some(m) = params["meta"].as_object_mut() {
